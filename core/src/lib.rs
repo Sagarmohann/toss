@@ -1,0 +1,1866 @@
+//! Toss sends files straight from one device to another, nearby or far away.
+
+mod files;
+mod store;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use bytes::{Bytes, BytesMut};
+use files::{Layout, Staging};
+use iroh::{
+    Endpoint, EndpointId, RelayMode, TransportAddr,
+    address_lookup::{self, AddressLookup, EndpointData},
+    endpoint::{Connection, ConnectionError, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, VarInt, presets},
+};
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+use n0_future::{StreamExt, boxed::BoxStream};
+use serde::Serialize;
+use store::{Contact, Invite, Queued, Saved, clean_name};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use wire::{ALPN, Answer, Hello, Key, LARGE, Manifest, Note, PieceHead, Request, SMALL};
+
+pub const NEARBY: &str = "toss";
+const LANES: usize = 8;
+const BLOCK: usize = 1024 * 1024;
+const STALLED: Duration = Duration::from_secs(120);
+/// How long someone nearby may be gone before what was meant for them is given up.
+const LEFT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+/// Room to leave on the disk.
+const SPARE: u64 = 200 << 20;
+const INVITE_DAYS: u64 = 3;
+/// Told to someone whose invite link was already used or is too old.
+const USED_LINK: u32 = 2;
+/// How many devices that are not in the list may be connected at once.
+const STRANGERS: usize = 24;
+
+pub struct Options {
+    pub home: PathBuf,
+    pub downloads: PathBuf,
+    pub name: String,
+    pub route: Route,
+    /// Only devices using the same word find each other nearby. Normally `NEARBY`.
+    pub nearby: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Route {
+    /// The local network when both are on it, else straight over the internet, else a relay.
+    #[default]
+    Best,
+    /// Never use the internet.
+    LocalOnly,
+    /// Only to test how the slowest route behaves.
+    RelayOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    /// Counting files.
+    Reading,
+    /// The other person is away; it starts by itself when they are back.
+    Waiting,
+    /// Waiting for them to press Accept.
+    Asking,
+    Moving,
+    Done,
+    Declined,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobView {
+    pub id: u64,
+    pub peer: String,
+    /// The other side's name, also when they are no longer around.
+    pub who: String,
+    pub sending: bool,
+    pub title: String,
+    pub stage: Stage,
+    pub size: u64,
+    pub moved: u64,
+    /// Bytes per second.
+    pub rate: u64,
+    pub error: Option<String>,
+    /// Where received files are.
+    pub saved: Vec<PathBuf>,
+    /// Links inside folders, which are not sent.
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PersonView {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub nearby: bool,
+    pub online: bool,
+    pub contact: bool,
+    pub trusted: bool,
+    /// The connection has to go through a relay, which is slower.
+    pub relayed: bool,
+    /// Their invite link no longer works, so they need to send a new one.
+    pub refused: bool,
+    /// Tells apart people with the same name.
+    pub tag: Option<String>,
+}
+
+/// Someone used an invite link. The person says whether that is who they sent it to.
+#[derive(Debug, Clone, Serialize)]
+pub struct JoinedView {
+    pub id: String,
+    pub name: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OfferView {
+    pub id: u64,
+    pub peer: String,
+    pub name: String,
+    pub contact: bool,
+    pub title: String,
+    pub files: usize,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct View {
+    pub name: String,
+    /// This device's own code, for others to compare.
+    pub code: String,
+    pub hidden: bool,
+    pub people: Vec<PersonView>,
+    pub jobs: Vec<JobView>,
+    pub offers: Vec<OfferView>,
+    pub joined: Vec<JoinedView>,
+}
+
+struct Peer {
+    name: String,
+    platform: String,
+    conn: Connection,
+}
+
+struct Job {
+    view: JobView,
+    peer: EndpointId,
+    moved: Arc<AtomicU64>,
+    /// Set once pieces move, to work out the speed.
+    clock: Option<(Instant, u64)>,
+    stop: Option<watch::Sender<bool>>,
+    running: bool,
+    /// Where a paused transfer keeps what already arrived.
+    kept: Option<PathBuf>,
+}
+
+struct Offer {
+    view: OfferView,
+    reply: oneshot::Sender<(bool, bool)>,
+}
+
+#[derive(Default)]
+struct State {
+    saved: Saved,
+    peers: HashMap<EndpointId, Peer>,
+    /// Every open connection, with the other side's session.
+    open: Vec<(EndpointId, u64, Connection)>,
+    nearby: HashSet<EndpointId>,
+    dialing: HashSet<EndpointId>,
+    jobs: Vec<Job>,
+    offers: Vec<Offer>,
+    arriving: HashMap<(EndpointId, Key), Arc<Arriving>>,
+    /// Transfers being dealt with, so the same one is never handled twice at once.
+    slots: HashMap<(EndpointId, Key), watch::Sender<bool>>,
+    /// Offers being read or carried out, per device.
+    handling: HashMap<EndpointId, usize>,
+    /// Devices that are shaking hands right now, by where they come from.
+    knocking: HashMap<String, usize>,
+    /// Strangers who were turned down a moment ago.
+    declined: HashMap<EndpointId, Instant>,
+    /// Questions that came to nothing, per person in the list, and under `None` for all strangers together.
+    /// Too many of them, and whoever it was has to wait.
+    bother: HashMap<Option<EndpointId>, Vec<Instant>>,
+    quiet_until: HashMap<Option<EndpointId>, Instant>,
+    /// Transfers that broke off after they were accepted. They may go on without a new question.
+    broke_off: HashMap<EndpointId, Instant>,
+    refused: HashSet<EndpointId>,
+    next: u64,
+}
+
+struct Inner {
+    endpoint: Endpoint,
+    home: PathBuf,
+    downloads: PathBuf,
+    nearby: String,
+    session: u64,
+    /// Lets the window's own thread start work here.
+    runtime: tokio::runtime::Handle,
+    state: Mutex<State>,
+    changed: watch::Sender<()>,
+    /// Held while running, so that no second copy uses the same folder.
+    lock: Mutex<Option<std::fs::File>>,
+}
+
+#[derive(Clone)]
+pub struct Toss(Arc<Inner>);
+
+/// One transfer coming in.
+struct Arriving {
+    staging: Staging,
+    pieces: Mutex<Pieces>,
+    moved: Arc<AtomicU64>,
+    /// Told when a piece is complete, or when one fails for good.
+    events: mpsc::UnboundedSender<Result<()>>,
+    /// Set when this attempt ends. Nothing may touch the files after that.
+    over: watch::Sender<bool>,
+    saving: Mutex<()>,
+}
+
+struct Slot(Toss, (EndpointId, Key), watch::Receiver<bool>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.lock().slots.remove(&self.1);
+    }
+}
+
+/// Counts something for as long as it lives.
+struct Count(Toss, Box<dyn Fn(&mut State) + Send>);
+
+impl Drop for Count {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        (self.1)(&mut s);
+    }
+}
+
+/// Local discovery that can really be switched off. iroh keeps every service it was ever given, so it gets
+/// this one, once, and the part that announces us is swapped inside it.
+#[derive(Debug, Clone, Default)]
+struct Nearby(Arc<Mutex<(Option<MdnsAddressLookup>, Option<EndpointData>)>>);
+
+impl Nearby {
+    fn set(&self, mdns: Option<MdnsAddressLookup>) {
+        let mut now = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(m), Some(data)) = (&mdns, &now.1) {
+            m.publish(data);
+        }
+        now.0 = mdns;
+    }
+}
+
+impl AddressLookup for Nearby {
+    fn publish(&self, data: &EndpointData) {
+        let mut now = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        now.1 = Some(data.clone());
+        if let Some(m) = &now.0 {
+            m.publish(data);
+        }
+    }
+
+    fn resolve(&self, id: EndpointId) -> Option<BoxStream<Result<address_lookup::Item, address_lookup::Error>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0.as_ref()?.resolve(id)
+    }
+}
+
+struct Pieces {
+    have: Vec<u8>,
+    busy: HashSet<u32>,
+    left: u32,
+    touched: BTreeSet<usize>,
+}
+
+fn has(bits: &[u8], i: u32) -> bool {
+    bits.get(i as usize / 8).is_some_and(|b| b >> (i % 8) & 1 == 1)
+}
+
+fn is_local(addr: &std::net::IpAddr) -> bool {
+    match addr {
+        std::net::IpAddr::V4(a) => a.is_private() || a.is_link_local() || a.is_loopback(),
+        std::net::IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(a) => a.is_private() || a.is_link_local() || a.is_loopback(),
+            None => a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
+        },
+    }
+}
+
+impl State {
+    /// In the list, and confirmed.
+    fn knows(&self, id: &EndpointId) -> bool {
+        self.saved.contacts.iter().any(|c| c.id == *id && !c.unconfirmed)
+    }
+
+    fn name_of(&self, id: &EndpointId) -> String {
+        let contact = self.saved.contacts.iter().find(|c| c.id == *id).map(|c| &c.name);
+        contact.or_else(|| self.peers.get(id).map(|p| &p.name)).cloned().unwrap_or_else(|| "Someone".into())
+    }
+
+    fn strangers(&self) -> usize {
+        self.peers.keys().filter(|id| self.saved.contacts.iter().all(|c| c.id != **id)).count()
+    }
+
+    /// Closes every connection to these devices, not only the newest.
+    fn hang_up(&mut self, whom: impl Fn(&EndpointId) -> bool) {
+        self.peers.retain(|id, _| !whom(id));
+        self.open.retain(|(id, _, conn)| {
+            let gone = whom(id);
+            if gone {
+                conn.close(VarInt::from_u32(0), b"goodbye");
+            }
+            !gone
+        });
+    }
+}
+
+impl Toss {
+    pub async fn start(options: Options) -> Result<Self> {
+        std::fs::create_dir_all(&options.home)?;
+        let key = store::key(&options.home)?;
+        let lock = store::lock(&options.home)?;
+        let mut saved = store::load(&options.home)?;
+        if saved.name.is_empty() {
+            saved.name = clean_name(&options.name);
+        }
+        // Someone who was only nearby may never come back, and there is no way to stop what is not shown.
+        let known: HashSet<_> = saved.contacts.iter().map(|c| c.id).collect();
+        saved.queue.retain(|q| known.contains(&q.to));
+        store::save(&options.home, &saved)?;
+
+        // Roomy windows keep a fast line full even when the other side is on another continent.
+        let transport = QuicTransportConfig::builder()
+            .max_concurrent_uni_streams(VarInt::from_u32(LANES as u32 * 4))
+            .max_concurrent_bidi_streams(VarInt::from_u32(4))
+            .stream_receive_window(VarInt::from_u32(16 << 20))
+            .receive_window(VarInt::from_u32(96 << 20))
+            .send_window(96 << 20)
+            .keep_alive_interval(Duration::from_secs(4))
+            .max_idle_timeout(Some(Duration::from_secs(15).try_into()?))
+            .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+            .build();
+        let mut builder = Endpoint::builder(presets::N0)
+            .secret_key(key)
+            .alpns(vec![ALPN.to_vec()])
+            .transport_config(transport);
+        match options.route {
+            Route::Best => {}
+            Route::LocalOnly => builder = builder.relay_mode(RelayMode::Disabled).clear_address_lookup(),
+            Route::RelayOnly => builder = builder.clear_ip_transports(),
+        }
+        let endpoint = builder.bind().await.context("couldn't open a network connection")?;
+        let inner = Inner {
+            endpoint,
+            home: options.home,
+            downloads: options.downloads,
+            nearby: options.nearby,
+            session: rand::random(),
+            runtime: tokio::runtime::Handle::current(),
+            state: Mutex::new(State { saved, next: 1, ..State::default() }),
+            changed: watch::Sender::new(()),
+            lock: Mutex::new(Some(lock)),
+        };
+        let me = Self(Arc::new(inner));
+        {
+            let mut s = me.lock();
+            for q in s.saved.queue.clone() {
+                s.next = s.next.max(q.job + 1);
+                let job = new_job(q.job, q.to, s.name_of(&q.to), true, title_of(&q.paths), Stage::Waiting);
+                s.jobs.push(job);
+            }
+        }
+        for (id, p) in me.tidy().await {
+            let mut s = me.lock();
+            let job = s.next;
+            s.next += 1;
+            let who = s.name_of(&id);
+            s.jobs.push(paused_job(job, id, who, p.title, p.size, p.moved, p.dir));
+        }
+        tokio::spawn(me.clone().accept_loop());
+        tokio::spawn(me.clone().nearby_loop());
+        tokio::spawn(me.clone().keep_in_touch());
+        tokio::spawn(me.clone().measure());
+        Ok(me)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn touch(&self) {
+        self.0.changed.send_replace(());
+    }
+
+    fn save(&self, s: &State) {
+        if let Err(e) = store::save(&self.0.home, &s.saved) {
+            tracing::error!("couldn't save: {e:#}");
+        }
+    }
+
+    /// Fires whenever `view` would return something new.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.0.changed.subscribe()
+    }
+
+    pub fn id(&self) -> String {
+        self.0.endpoint.id().to_string()
+    }
+
+    /// Hangs up, and waits until half-finished transfers have noted how far they got.
+    pub async fn close(&self) {
+        self.0.endpoint.close().await;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !self.lock().slots.is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.0.lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    /// Clears away half-finished transfers nobody will finish, and returns those of people in the list.
+    async fn tidy(&self) -> Vec<(EndpointId, files::Paused)> {
+        if !self.lock().saved.received {
+            return vec![];
+        }
+        let downloads = self.0.downloads.clone();
+        let all = tokio::task::spawn_blocking(move || files::paused(&downloads)).await.unwrap_or_default();
+        let s = self.lock();
+        let (known, others): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .filter_map(|p| Some((p.peer.parse::<EndpointId>().ok()?, p)))
+            .partition(|(id, _)| s.saved.contacts.iter().any(|c| c.id == *id));
+        for (_, p) in others.into_iter().filter(|(_, p)| p.age > Duration::from_secs(86400)) {
+            self.0.runtime.spawn_blocking(move || std::fs::remove_dir_all(p.dir));
+        }
+        known
+    }
+
+    // ---- What a person can do ----
+
+    pub fn view(&self) -> View {
+        let s = self.lock();
+        let mut people: Vec<PersonView> = Vec::new();
+        for c in s.saved.contacts.iter().filter(|c| !c.unconfirmed) {
+            let peer = s.peers.get(&c.id);
+            people.push(PersonView {
+                id: c.id.to_string(),
+                name: c.name.clone(),
+                platform: c.platform.clone(),
+                nearby: peer.is_some_and(|p| s.nearby.contains(&c.id) || nearby(&p.conn)),
+                online: peer.is_some(),
+                contact: true,
+                trusted: c.trusted,
+                relayed: peer.is_some_and(|p| relayed(&p.conn)),
+                refused: s.refused.contains(&c.id),
+                tag: None,
+            });
+        }
+        for (id, p) in &s.peers {
+            if s.saved.contacts.iter().all(|c| c.id != *id) {
+                people.push(PersonView {
+                    id: id.to_string(),
+                    name: p.name.clone(),
+                    platform: p.platform.clone(),
+                    nearby: true,
+                    online: true,
+                    contact: false,
+                    trusted: false,
+                    relayed: false,
+                    refused: false,
+                    tag: None,
+                });
+            }
+        }
+        // Anyone can call themselves anything, so equal names always show which is which.
+        let mut names: HashMap<String, usize> = HashMap::new();
+        for p in &people {
+            *names.entry(look_alike(&p.name)).or_default() += 1;
+        }
+        for p in people.iter_mut().filter(|p| names[&look_alike(&p.name)] > 1) {
+            p.tag = Some(p.id[..4].to_uppercase());
+        }
+        people.sort_by_key(|p| (!p.contact, !p.nearby, !p.online, p.name.to_lowercase(), p.id.clone()));
+        let jobs = s
+            .jobs
+            .iter()
+            .map(|j| JobView { moved: j.moved.load(Relaxed).min(j.view.size), ..j.view.clone() })
+            .collect();
+        let offers = s.offers.iter().map(|o| {
+            let mut view = o.view.clone();
+            if let Some(tag) = people.iter().find(|p| p.id == view.peer).and_then(|p| p.tag.as_ref()) {
+                view.name = format!("{} {tag}", view.name);
+            }
+            view
+        });
+        View {
+            offers: offers.collect(),
+            name: s.saved.name.clone(),
+            code: store::code(&self.0.endpoint.id()),
+            hidden: s.saved.hidden,
+            people,
+            jobs,
+            joined: s
+                .saved
+                .contacts
+                .iter()
+                .filter(|c| c.unconfirmed)
+                .map(|c| JoinedView { id: c.id.to_string(), name: c.name.clone(), code: store::code(&c.id) })
+                .collect(),
+        }
+    }
+
+    pub fn send(&self, to: &str, paths: Vec<PathBuf>) -> Result<u64> {
+        let to: EndpointId = to.parse().context("unknown person")?;
+        if paths.is_empty() {
+            bail!("choose something to send");
+        }
+        let mut s = self.lock();
+        let id = s.next;
+        s.next += 1;
+        s.jobs.retain(|j| j.peer != to || !finished(j.view.stage));
+        let job = new_job(id, to, s.name_of(&to), true, title_of(&paths), Stage::Waiting);
+        s.jobs.push(job);
+        s.saved.queue.push(Queued { job: id, to, paths, ticket: rand::random() });
+        self.save(&s);
+        drop(s);
+        self.touch();
+        self.run_queue(to);
+        Ok(id)
+    }
+
+    pub fn answer(&self, offer: u64, yes: bool, always: bool) {
+        let mut s = self.lock();
+        if let Some(i) = s.offers.iter().position(|o| o.view.id == offer) {
+            let o = s.offers.remove(i);
+            if !yes && let Ok(id) = o.view.peer.parse() {
+                s.declined.insert(id, Instant::now());
+            }
+            let _ = o.reply.send((yes, always));
+        }
+        drop(s);
+        self.touch();
+    }
+
+    /// Stops a running or waiting transfer, or clears a finished one.
+    pub fn cancel(&self, job: u64) {
+        let mut s = self.lock();
+        s.saved.queue.retain(|q| q.job != job);
+        self.save(&s);
+        if let Some(i) = s.jobs.iter().position(|j| j.view.id == job) {
+            let j = s.jobs.remove(i);
+            if let Some(stop) = j.stop {
+                stop.send_replace(true);
+            }
+            if let (Some(dir), false) = (j.kept, j.running) {
+                self.0.runtime.spawn_blocking(move || std::fs::remove_dir_all(dir));
+            }
+        }
+        drop(s);
+        self.touch();
+    }
+
+    pub fn invite(&self) -> String {
+        let token: Key = rand::random();
+        let mut s = self.lock();
+        s.saved.invites.retain(|i| i.until > store::now());
+        s.saved.invites.push(Invite { token, until: store::now() + INVITE_DAYS * 86400 });
+        self.save(&s);
+        store::make_link(self.0.endpoint.id(), token, &s.saved.name)
+    }
+
+    pub fn add(&self, link: &str) -> Result<String> {
+        let (id, token, name) = store::read_link(link)?;
+        if id == self.0.endpoint.id() {
+            bail!("That's your own link. Send it to someone else.");
+        }
+        let mut s = self.lock();
+        match s.saved.contacts.iter_mut().find(|c| c.id == id) {
+            Some(c) => c.token = Some(token),
+            None => s.saved.contacts.push(Contact {
+                id,
+                name: name.clone(),
+                platform: String::new(),
+                trusted: false,
+                token: Some(token),
+                unconfirmed: false,
+            }),
+        }
+        s.refused.remove(&id);
+        // Say hello again so they learn about the invite.
+        s.hang_up(|who| *who == id);
+        self.save(&s);
+        drop(s);
+        self.touch();
+        self.dial(id);
+        Ok(name)
+    }
+
+    pub fn remove(&self, person: &str) {
+        let Ok(id) = person.parse::<EndpointId>() else { return };
+        let mut s = self.lock();
+        s.saved.contacts.retain(|c| c.id != id);
+        s.saved.queue.retain(|q| q.to != id);
+        s.jobs.retain(|j| j.peer != id);
+        s.hang_up(|who| *who == id);
+        self.save(&s);
+        // What they agreed to earlier ends here too.
+        s.broke_off.remove(&id);
+        if s.saved.received {
+            let (downloads, who) = (self.0.downloads.clone(), id.to_string());
+            self.0.runtime.spawn_blocking(move || files::forget(&downloads, &who));
+        }
+        drop(s);
+        self.touch();
+    }
+
+    /// Puts a nearby device in the list for good.
+    pub fn keep(&self, person: &str) {
+        if let Ok(id) = person.parse() {
+            self.befriend(id);
+            self.touch();
+        }
+    }
+
+    /// Says whether someone who used an invite link is the right person.
+    pub fn confirm(&self, person: &str, right: bool) {
+        if !right {
+            return self.remove(person);
+        }
+        let Ok(id) = person.parse::<EndpointId>() else { return };
+        let mut s = self.lock();
+        if let Some(c) = s.saved.contacts.iter_mut().find(|c| c.id == id) {
+            c.unconfirmed = false;
+        }
+        self.save(&s);
+        drop(s);
+        self.touch();
+    }
+
+    pub fn set_trusted(&self, person: &str, trusted: bool) {
+        let Ok(id) = person.parse::<EndpointId>() else { return };
+        let mut s = self.lock();
+        if let Some(c) = s.saved.contacts.iter_mut().find(|c| c.id == id) {
+            c.trusted = trusted;
+        }
+        self.save(&s);
+        drop(s);
+        self.touch();
+    }
+
+    pub fn rename_me(&self, name: &str) {
+        let mut s = self.lock();
+        s.saved.name = clean_name(name);
+        self.save(&s);
+        drop(s);
+        self.touch();
+    }
+
+    /// Hidden devices don't announce themselves on the local network and refuse strangers.
+    pub fn set_hidden(&self, hidden: bool) {
+        let mut s = self.lock();
+        s.saved.hidden = hidden;
+        self.save(&s);
+        if hidden {
+            let known: HashSet<_> = s.saved.contacts.iter().map(|c| c.id).collect();
+            s.hang_up(|who| !known.contains(who));
+        }
+        drop(s);
+        self.touch();
+    }
+
+    // ---- Finding and greeting each other ----
+
+    async fn accept_loop(self) {
+        // Anyone can knock, but only a few at a time, and one address cannot take every place.
+        let door = Arc::new(Semaphore::new(64));
+        while let Some(incoming) = self.0.endpoint.accept().await {
+            let Ok(permit) = door.clone().try_acquire_owned() else {
+                incoming.refuse();
+                continue;
+            };
+            let from = match incoming.remote_addr() {
+                IncomingAddr::Ip(a) => a.ip().to_string(),
+                IncomingAddr::Relay { endpoint_id, .. } => endpoint_id.to_string(),
+                _ => String::new(),
+            };
+            let Some(knock) = self.count(8, move |s, by| tally(&mut s.knocking, &from, by)) else {
+                incoming.refuse();
+                continue;
+            };
+            let me = self.clone();
+            tokio::spawn(async move {
+                let greeted = tokio::time::timeout(Duration::from_secs(15), async {
+                    let conn = incoming.await?;
+                    let result = me.greet_back(&conn).await;
+                    if result.is_err() {
+                        conn.close(VarInt::from_u32(1), b"not allowed");
+                    }
+                    result.map(|(hello, told)| (conn, hello, told))
+                });
+                let greeted = greeted.await;
+                drop((permit, knock));
+                match greeted {
+                    Ok(Ok((conn, hello, told))) => {
+                        me.connected(conn, hello, told).await;
+                    }
+                    Ok(Err(e)) => tracing::debug!("turned away: {e:#}"),
+                    Err(_) => tracing::debug!("turned away: too slow"),
+                }
+            });
+        }
+    }
+
+    async fn greet_back(&self, conn: &Connection) -> Result<(Hello, Option<Key>)> {
+        let id = conn.remote_id();
+        let (mut tx, mut rx) = conn.accept_bi().await?;
+        let Request::Hello(mut hello) = wire::get(&mut rx, SMALL).await? else { bail!("no greeting") };
+        hello.name = clean_name(&hello.name);
+        hello.platform = clean_name(&hello.platform);
+        let friend = self.admit(conn, &hello)?;
+        let (name, token) = self.introduce(id);
+        wire::put(&mut tx, &Hello { name, platform: platform(), token, session: self.0.session, friend }).await?;
+        tx.finish()?;
+        Ok((hello, token))
+    }
+
+    /// Decides whether a device that just introduced itself may stay. Returns whether it is in the list.
+    fn admit(&self, conn: &Connection, hello: &Hello) -> Result<bool> {
+        let id = conn.remote_id();
+        let mut s = self.lock();
+        let invited = hello.token.and_then(|t| {
+            let i = s.saved.invites.iter().position(|i| i.token == t && i.until > store::now())?;
+            Some(s.saved.invites.remove(i))
+        });
+        if invited.is_some() && s.saved.contacts.iter().all(|c| c.id != id) {
+            s.saved.contacts.push(Contact {
+                id,
+                name: hello.name.clone(),
+                platform: hello.platform.clone(),
+                trusted: false,
+                token: None,
+                unconfirmed: true,
+            });
+        }
+        if invited.is_some() {
+            self.save(&s);
+        }
+        let friend = s.saved.contacts.iter().any(|c| c.id == id);
+        if !friend {
+            if hello.token.is_some() {
+                conn.close(VarInt::from_u32(USED_LINK), b"used link");
+                bail!("a used invite link");
+            }
+            // Being nearby means announcing itself on this network, not just having a private address.
+            if s.saved.hidden || !s.nearby.contains(&id) {
+                bail!("a stranger from far away");
+            }
+            if s.strangers() >= STRANGERS {
+                bail!("too many strangers");
+            }
+        }
+        Ok(friend)
+    }
+
+    /// Our name, and the invite they gave us if they have not confirmed it yet.
+    fn introduce(&self, to: EndpointId) -> (String, Option<Key>) {
+        let s = self.lock();
+        (s.saved.name.clone(), s.saved.contacts.iter().find(|c| c.id == to).and_then(|c| c.token))
+    }
+
+    /// Notes that they turned down our invite link.
+    fn check_refusal(&self, conn: &Connection) {
+        if let Some(ConnectionError::ApplicationClosed(c)) = conn.close_reason()
+            && c.error_code == VarInt::from_u32(USED_LINK)
+        {
+            let id = conn.remote_id();
+            let mut s = self.lock();
+            if let Some(c) = s.saved.contacts.iter_mut().find(|c| c.id == id) {
+                c.token = None;
+            }
+            s.refused.insert(id);
+            self.save(&s);
+            drop(s);
+            self.touch();
+        }
+    }
+
+    fn dial(&self, id: EndpointId) {
+        let mut s = self.lock();
+        let contact = s.saved.contacts.iter().find(|c| c.id == id);
+        let (friend, token) = (contact.is_some(), contact.and_then(|c| c.token));
+        if s.saved.hidden && !friend {
+            return;
+        }
+        if id == self.0.endpoint.id() || s.peers.contains_key(&id) || !s.dialing.insert(id) {
+            return;
+        }
+        let hello = Hello { name: s.saved.name.clone(), platform: platform(), token, session: self.0.session, friend };
+        drop(s);
+        let me = self.clone();
+        self.0.runtime.spawn(async move {
+            let greeted = tokio::time::timeout(Duration::from_secs(12), async {
+                let conn = me.0.endpoint.connect(id, ALPN).await?;
+                let (mut tx, mut rx) = conn.open_bi().await?;
+                wire::put(&mut tx, &Request::Hello(hello)).await?;
+                tx.finish()?;
+                let back = wire::get(&mut rx, SMALL).await;
+                me.check_refusal(&conn);
+                let mut back: Hello = back?;
+                back.name = clean_name(&back.name);
+                back.platform = clean_name(&back.platform);
+                me.admit(&conn, &back)?;
+                anyhow::Ok((conn, back))
+            });
+            let greeted = greeted.await;
+            me.lock().dialing.remove(&id);
+            // Asking again at once only helps when nobody answered.
+            let turned_down = matches!(&greeted, Ok(Err(e)) if e.to_string().contains("closed by peer"));
+            match greeted {
+                Ok(Ok((conn, hello))) => return me.connected(conn, hello, token).await,
+                Ok(Err(e)) => tracing::debug!("{} is away: {e:#}", id.fmt_short()),
+                Err(_) => tracing::debug!("{} is away", id.fmt_short()),
+            }
+            // It showed up nearby while this call was still trying an old address.
+            if !turned_down && me.lock().nearby.contains(&id) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                me.dial(id);
+            }
+        });
+    }
+
+    /// Runs for as long as the connection lives.
+    /// `told` is the invite we showed them in our greeting.
+    async fn connected(&self, conn: Connection, hello: Hello, told: Option<Key>) {
+        let id = conn.remote_id();
+        {
+            let mut s = self.lock();
+            // They were added while the two devices were still greeting each other. Start over, with the invite.
+            if s.saved.contacts.iter().any(|c| c.id == id && c.token.is_some() && c.token != told) {
+                drop(s);
+                conn.close(VarInt::from_u32(0), b"again");
+                return self.dial(id);
+            }
+            if let Some(c) = s.saved.contacts.iter_mut().find(|c| c.id == id) {
+                // The name stays as it was when they were added, so nobody can turn into someone else later.
+                c.platform = hello.platform.clone();
+                if hello.friend {
+                    c.token = None;
+                    s.refused.remove(&id);
+                }
+                self.save(&s);
+            } else if s.saved.hidden || !s.nearby.contains(&id) {
+                // Hidden or removed while the two devices were still greeting each other.
+                return conn.close(VarInt::from_u32(0), b"hidden");
+            }
+            // They started again, so whatever ran before is gone. Waiting for it to time out would only cost time.
+            s.open.retain(|(who, session, old)| {
+                let gone = *who == id && *session != hello.session;
+                if gone {
+                    old.close(VarInt::from_u32(0), b"restarted");
+                }
+                !gone
+            });
+            // Both sides may dial at once, which makes two. More than a few is somebody trying to fill the memory.
+            while s.open.iter().filter(|(who, ..)| *who == id).count() >= 4 {
+                if let Some(i) = s.open.iter().position(|(who, ..)| *who == id) {
+                    s.open.remove(i).2.close(VarInt::from_u32(0), b"too many");
+                }
+            }
+            s.open.push((id, hello.session, conn.clone()));
+            s.peers.insert(id, Peer { name: hello.name, platform: hello.platform, conn: conn.clone() });
+        }
+        self.touch();
+        self.run_queue(id);
+        let me = self.clone();
+        let pieces = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(rx) = pieces.accept_uni().await {
+                let me = me.clone();
+                tokio::spawn(async move { me.take_piece(id, rx).await });
+            }
+        });
+        while let Ok((tx, rx)) = conn.accept_bi().await {
+            let me = self.clone();
+            let conn = conn.clone();
+            let Some(turn) = self.count(3, move |s, by| tally(&mut s.handling, &id, by)) else { continue };
+            tokio::spawn(async move {
+                let _turn = turn;
+                if let Err(e) = me.receive(conn, tx, rx).await {
+                    tracing::debug!("offer ended: {e:#}");
+                }
+            });
+        }
+        self.check_refusal(&conn);
+        {
+            let mut s = self.lock();
+            s.open.retain(|(_, _, c)| c.stable_id() != conn.stable_id());
+            if s.peers.get(&id).is_some_and(|p| p.conn.stable_id() == conn.stable_id()) {
+                s.peers.remove(&id);
+            }
+        }
+        self.touch();
+        self.after_leaving(id).await;
+    }
+
+    /// Someone who is not in the list has no place in the window once they are gone, so what was meant for
+    /// them must not wait unseen and go out by itself some other day.
+    async fn after_leaving(&self, id: EndpointId) {
+        tokio::time::sleep(LEFT).await;
+        let mut s = self.lock();
+        if s.peers.contains_key(&id) || s.saved.contacts.iter().any(|c| c.id == id) {
+            return;
+        }
+        let before = s.saved.queue.len();
+        s.saved.queue.retain(|q| q.to != id);
+        if s.saved.queue.len() != before {
+            self.save(&s);
+        }
+        for j in s.jobs.iter_mut().filter(|j| j.peer == id && j.view.sending && !finished(j.view.stage)) {
+            j.view.stage = Stage::Failed;
+            j.view.error = Some("They left before it was sent.".into());
+        }
+        drop(s);
+        self.touch();
+    }
+
+    async fn nearby_loop(self) {
+        let mut hidden = self.lock().saved.hidden;
+        let mut changes = self.changes();
+        let service = Nearby::default();
+        if let Ok(lookup) = self.0.endpoint.address_lookup() {
+            lookup.add(service.clone());
+        }
+        loop {
+            let found = MdnsAddressLookup::builder().service_name(&self.0.nearby).advertise(!hidden).build(self.0.endpoint.id());
+            let mdns = match found {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!("can't look for nearby devices: {e:#}");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+            };
+            let mut events = mdns.subscribe().await;
+            service.set(Some(mdns));
+            loop {
+                tokio::select! {
+                    event = events.next() => match event {
+                        Some(DiscoveryEvent::Discovered { endpoint_info, .. }) => {
+                            let id = endpoint_info.endpoint_id;
+                            let mut s = self.lock();
+                            if s.nearby.len() < 256 {
+                                s.nearby.insert(id);
+                            }
+                            drop(s);
+                            self.dial(id);
+                        }
+                        Some(DiscoveryEvent::Expired { endpoint_id }) => {
+                            self.lock().nearby.remove(&endpoint_id);
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                    _ = self.0.endpoint.closed() => return,
+                    _ = changes.changed() => {
+                        let now = self.lock().saved.hidden;
+                        if now != hidden {
+                            hidden = now;
+                            service.set(None);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn keep_in_touch(self) {
+        for round in 0u32.. {
+            if self.0.endpoint.is_closed() {
+                return;
+            }
+            let ids: Vec<_> = {
+                let s = self.lock();
+                // Whoever comes online calls the others, so there is no need to keep asking for people who are away.
+                let waited_for = |id: &EndpointId| s.saved.queue.iter().any(|q| q.to == *id);
+                let far = s.saved.contacts.iter().map(|c| c.id).filter(|id| round < 5 || round.is_multiple_of(5) || waited_for(id));
+                far.chain(s.nearby.iter().copied()).collect()
+            };
+            for id in ids {
+                self.dial(id);
+            }
+            if round.is_multiple_of(1800) {
+                self.tidy().await;
+            }
+            tokio::time::sleep(Duration::from_secs(12)).await;
+        }
+    }
+
+    /// Keeps the speed current while something moves.
+    async fn measure(self) {
+        while !self.0.endpoint.is_closed() {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let mut s = self.lock();
+            let mut live = false;
+            for j in s.jobs.iter_mut().filter(|j| j.view.stage == Stage::Moving) {
+                live = true;
+                let moved = j.moved.load(Relaxed);
+                if let Some((then, before)) = j.clock {
+                    let secs = then.elapsed().as_secs_f64();
+                    let now = moved.saturating_sub(before) as f64 / secs;
+                    let old = j.view.rate as f64;
+                    j.view.rate = if old == 0.0 { now } else { old * 0.8 + now * 0.2 } as u64;
+                }
+                j.clock = Some((Instant::now(), moved));
+            }
+            drop(s);
+            if live {
+                self.touch();
+            }
+        }
+    }
+
+    /// Adds one to a count, and takes it off again when the result is dropped. `None` if it is full.
+    fn count(&self, limit: usize, tally: impl Fn(&mut State, isize) -> usize + Send + 'static) -> Option<Count> {
+        let now = tally(&mut self.lock(), 1);
+        let count = Count(self.clone(), Box::new(move |s| _ = tally(s, -1)));
+        (now <= limit).then_some(count)
+    }
+
+    fn with_job(&self, id: u64, f: impl FnOnce(&mut Job)) {
+        let mut s = self.lock();
+        if let Some(j) = s.jobs.iter_mut().find(|j| j.view.id == id) {
+            f(j);
+        }
+        drop(s);
+        self.touch();
+    }
+
+    // ---- Sending ----
+
+    /// Starts everything waiting for this person, one after another.
+    fn run_queue(&self, to: EndpointId) {
+        let mut s = self.lock();
+        let Some(conn) = s.peers.get(&to).map(|p| p.conn.clone()) else {
+            drop(s);
+            return self.dial(to);
+        };
+        if s.jobs.iter().any(|j| j.peer == to && j.view.sending && j.running) {
+            return;
+        }
+        let Some(next) = s.saved.queue.iter().find(|q| q.to == to).cloned() else { return };
+        let (stop, stopped) = watch::channel(false);
+        let Some(job) = s.jobs.iter_mut().find(|j| j.view.id == next.job) else { return };
+        job.running = true;
+        job.stop = Some(stop);
+        job.view.stage = Stage::Reading;
+        job.view.error = None;
+        let moved = job.moved.clone();
+        drop(s);
+        self.touch();
+        let me = self.clone();
+        self.0.runtime.spawn(async move {
+            let id = next.job;
+            // A folder that is being worked on: offer it again with the files as they are now. The rest is not sent twice.
+            let mut quick = 0;
+            let result = loop {
+                let began = Instant::now();
+                let last = quick >= 4;
+                let result = me.give(&conn, &next, moved.clone(), stopped.clone(), last).await;
+                let changed = result.as_ref().is_err_and(|e| e.is::<files::Changed>());
+                if !changed || last || conn.close_reason().is_some() || *stopped.borrow() {
+                    break result;
+                }
+                quick = if began.elapsed() < Duration::from_secs(30) { quick + 1 } else { 0 };
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            // Losing the connection is not a failure: it carries on when they are back.
+            let lost = result.is_err() && conn.close_reason().is_some();
+            {
+                let mut s = me.lock();
+                // Dropped from the queue in the meantime, because they left for good.
+                let lost = lost && s.saved.queue.iter().any(|q| q.job == id);
+                if !lost {
+                    s.saved.queue.retain(|q| q.job != id);
+                    me.save(&s);
+                }
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.view.id == id) {
+                    j.running = false;
+                    j.stop = None;
+                    j.clock = None;
+                    j.view.rate = 0;
+                    match result {
+                        Ok(stage) => j.view.stage = stage,
+                        Err(_) if lost => j.view.stage = Stage::Waiting,
+                        Err(e) => {
+                            j.view.stage = Stage::Failed;
+                            j.view.error = Some(plain(&e));
+                        }
+                    }
+                }
+            }
+            me.touch();
+            if lost {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            me.run_queue(to);
+        });
+    }
+
+    async fn give(&self, conn: &Connection, q: &Queued, moved: Arc<AtomicU64>, mut stopped: watch::Receiver<bool>, last: bool) -> Result<Stage> {
+        let paths = q.paths.clone();
+        self.with_job(q.job, |j| j.view.stage = Stage::Reading);
+        let files::Scan { manifest, sources, skipped } = tokio::task::spawn_blocking(move || files::scan(&paths)).await??;
+        if *stopped.borrow() {
+            return Ok(Stage::Done);
+        }
+        let layout = Layout::new(&manifest)?;
+        let key: Key = blake3::hash(&postcard::to_stdvec(&manifest)?).as_bytes()[..16].try_into()?;
+        moved.store(0, Relaxed);
+        self.with_job(q.job, |j| {
+            j.view.title = files::title(&manifest);
+            j.view.size = layout.total;
+            j.view.skipped = skipped;
+            j.view.stage = Stage::Asking;
+        });
+
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        // If they turn down a list for its length, they stop reading it, and their answer says why.
+        let offered = wire::put(&mut tx, &Request::Offer { key, ticket: q.ticket, manifest: manifest.clone() }).await;
+        if offered.is_err() && conn.close_reason().is_some() {
+            offered?;
+        }
+        let answer = tokio::select! {
+            a = wire::get::<Answer>(&mut rx, LARGE) => a?,
+            _ = wanted(&mut stopped) => {
+                let _ = wire::put(&mut tx, &Note::Cancel).await;
+                let _ = tx.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
+                return Ok(Stage::Done);
+            }
+        };
+        let have = match answer {
+            Answer::Yes { have } => have,
+            Answer::No => return Ok(Stage::Declined),
+            Answer::CantSave => bail!("they couldn't save it"),
+            Answer::TooMany => bail!("they only take this many files from people in their list. Ask them to add you, or zip the folder"),
+            Answer::Done => {
+                moved.store(layout.total, Relaxed);
+                return Ok(Stage::Done);
+            }
+            Answer::NoSpace { free } => bail!("they only have {} free", size_text(free)),
+        };
+        self.with_job(q.job, |j| j.view.stage = Stage::Moving);
+
+        let todo: Vec<u32> = (0..wire::pieces(layout.total)).filter(|i| !has(&have, *i)).collect();
+        let work = Arc::new(Outgoing { conn: conn.clone(), key, manifest, sources, layout, todo, next: AtomicU64::new(0) });
+        let mut lanes = tokio::task::JoinSet::new();
+        for _ in 0..LANES {
+            lanes.spawn(work.clone().lane());
+        }
+        let mut notes = listen(rx);
+        let mut broken: Option<anyhow::Error> = None;
+        let mut give_up = Instant::now();
+        let mut cancelled = false;
+        let result = loop {
+            tokio::select! {
+                note = notes.recv() => match note {
+                    Some(Note::Progress(n)) => moved.store(n, Relaxed),
+                    Some(Note::Done) => {
+                        moved.store(work.layout.total, Relaxed);
+                        break Ok(Stage::Done);
+                    }
+                    Some(Note::Cancel) => break Ok(Stage::Declined),
+                    Some(Note::Failed | Note::Changed) => break Err(anyhow!("they couldn't save it")),
+                    None => break Err(broken.unwrap_or_else(|| anyhow!("the other device stopped"))),
+                },
+                Some(lane) = lanes.join_next(), if broken.is_none() => {
+                    if let Err(e) = lane? {
+                        // When they stop, their reason arrives a moment after the pieces break.
+                        let ours = e.is::<files::Changed>();
+                        give_up = Instant::now() + if ours { Duration::ZERO } else { Duration::from_secs(3) };
+                        broken = Some(e);
+                    }
+                }
+                _ = tokio::time::sleep_until(give_up.into()), if broken.is_some() => break Err(broken.unwrap()),
+                _ = wanted(&mut stopped) => {
+                    cancelled = true;
+                    break Ok(Stage::Done);
+                }
+            }
+        };
+        lanes.shutdown().await;
+        let last = match &result {
+            _ if cancelled => Some(Note::Cancel),
+            Err(e) if e.is::<files::Changed>() && !last => Some(Note::Changed),
+            Err(_) if conn.close_reason().is_none() => Some(Note::Failed),
+            _ => None,
+        };
+        if let Some(note) = last {
+            let _ = wire::put(&mut tx, &note).await;
+        }
+        let _ = tx.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
+        result
+    }
+
+    fn befriend(&self, id: EndpointId) {
+        let mut s = self.lock();
+        if s.saved.contacts.iter().any(|c| c.id == id) {
+            return;
+        }
+        if let Some((name, platform)) = s.peers.get(&id).map(|p| (p.name.clone(), p.platform.clone())) {
+            s.saved.contacts.push(Contact { id, name, platform, trusted: false, token: None, unconfirmed: false });
+            self.save(&s);
+        }
+    }
+
+    // ---- Receiving ----
+
+    async fn receive(&self, conn: Connection, mut tx: SendStream, mut rx: RecvStream) -> Result<()> {
+        let peer = conn.remote_id();
+        let contact = self.lock().knows(&peer);
+        let limit = if contact { LARGE } else { LARGE / 8 };
+        let offer = tokio::time::timeout(Duration::from_secs(30), wire::get(&mut rx, limit)).await?;
+        if offer.as_ref().is_err_and(|e| e.is::<wire::TooLong>()) {
+            return reply(&mut tx, Answer::TooMany).await;
+        }
+        let Request::Offer { key, ticket, manifest } = offer? else { bail!("unexpected message") };
+        let mut notes = listen(rx);
+        let total = files::check(&manifest)?;
+        let who = peer.to_string();
+        if self.lock().saved.arrived.contains(&ticket) {
+            return reply(&mut tx, Answer::Done).await;
+        }
+        let (slot, mut replaced) = self.take_slot((peer, key)).await?;
+
+        // Someone who used an invite link has to be confirmed before they can ask anything.
+        let mut changes = self.changes();
+        while self.lock().saved.contacts.iter().any(|c| c.id == peer && c.unconfirmed) {
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = notes.recv() => bail!("withdrawn"),
+                _ = wanted(&mut replaced) => bail!("withdrawn"),
+            }
+        }
+
+        let downloads = self.0.downloads.clone();
+        let (used, contact, recent) = {
+            let s = self.lock();
+            let recent = s.broke_off.get(&peer).is_some_and(|t| t.elapsed() < Duration::from_secs(300));
+            (s.saved.received, s.knows(&peer), recent)
+        };
+        let (resumed, continues) = if !used {
+            (None, false)
+        } else {
+            let (d, w, m) = (downloads.clone(), who.clone(), manifest.clone());
+            tokio::task::spawn_blocking(move || {
+                let same = Staging::resume(&d, &w, &key, &m);
+                let continues = same.is_some() || files::continues(&d, &w, &m);
+                (same, continues)
+            })
+            .await?
+        };
+        // What was accepted and broke off carries on without a second question.
+        let agreed = continues && (contact || recent);
+        if !agreed && !self.ask(peer, &manifest, total, &mut notes, &mut replaced).await? {
+            return reply(&mut tx, Answer::No).await;
+        }
+        let (staging, have) = match resumed {
+            Some(all) => all,
+            None => {
+                let (d, w, m) = (downloads.clone(), who.clone(), manifest.clone());
+                let made = tokio::task::spawn_blocking(move || {
+                    std::fs::create_dir_all(&d)?;
+                    Staging::create(&d, &w, &key, &m, !agreed)
+                });
+                match made.await? {
+                    Ok((staging, have, gone)) => {
+                        self.lock().jobs.retain(|j| j.kept.as_ref().is_none_or(|k| !gone.contains(k)));
+                        (staging, have)
+                    }
+                    Err(e) => {
+                        self.failed(peer, &manifest, total, why_not_saved(&e));
+                        reply(&mut tx, Answer::CantSave).await?;
+                        return Err(e);
+                    }
+                }
+            }
+        };
+
+        let already = staging.layout.moved(&have);
+        // Room that other running transfers still need is not free.
+        let spoken_for: u64 = {
+            let s = self.lock();
+            s.arriving.values().map(|a| a.staging.layout.total.saturating_sub(a.moved.load(Relaxed))).sum()
+        };
+        let free = fs4::available_space(&downloads).unwrap_or(u64::MAX).saturating_sub(spoken_for);
+        let needed = (total - already).saturating_add(SPARE);
+        if free < needed {
+            if already == 0 {
+                tokio::task::spawn_blocking(move || staging.discard()).await?;
+            }
+            let why = format!("There isn't enough space. This needs {}, and {} is free.", size_text(needed), size_text(free));
+            self.failed(peer, &manifest, total, why);
+            return reply(&mut tx, Answer::NoSpace { free }).await;
+        }
+
+        let count = wire::pieces(total);
+        let left = (0..count).filter(|i| !has(&have, *i)).count() as u32;
+        let moved = Arc::new(AtomicU64::new(already));
+        let (events, mut done) = mpsc::unbounded_channel();
+        let arriving = Arc::new(Arriving {
+            staging,
+            pieces: Mutex::new(Pieces { have: have.clone(), busy: HashSet::new(), left, touched: BTreeSet::new() }),
+            moved: moved.clone(),
+            events,
+            over: watch::Sender::new(false),
+            saving: Mutex::new(()),
+        });
+        let (stop, mut stopped) = watch::channel(false);
+        let job = {
+            let mut s = self.lock();
+            if !s.saved.received {
+                s.saved.received = true;
+                self.save(&s);
+            }
+            s.arriving.insert((peer, key), arriving.clone());
+            let id = s.next;
+            s.next += 1;
+            let kept = Some(arriving.staging.dir().to_path_buf());
+            s.jobs.retain(|j| j.kept != kept && (j.peer != peer || j.view.sending || !finished(j.view.stage)));
+            let mut job = new_job(id, peer, s.name_of(&peer), false, files::title(&manifest), Stage::Moving);
+            job.kept = kept;
+            job.view.size = total;
+            job.moved = moved.clone();
+            job.stop = Some(stop);
+            job.running = true;
+            s.jobs.push(job);
+            id
+        };
+        self.touch();
+
+        // Broken off, but worth keeping what arrived.
+        let mut stalled = false;
+        let mut saving: Option<tokio::task::JoinHandle<()>> = None;
+        let result: Result<Option<Vec<PathBuf>>> = async {
+            // If the sender has just stopped, writing fails before their note about it is read. The note decides.
+            let _ = wire::put(&mut tx, &Answer::Yes { have }).await;
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            let mut last_save = Instant::now();
+            let mut progress = (moved.load(Relaxed), Instant::now());
+            while arriving.pieces.lock().unwrap().left > 0 {
+                tokio::select! {
+                    event = done.recv() => event.context("stopped")??,
+                    _ = tick.tick() => {
+                        let now = moved.load(Relaxed);
+                        let _ = wire::put(&mut tx, &Note::Progress(now)).await;
+                        if now != progress.0 {
+                            progress = (now, Instant::now());
+                        } else if progress.1.elapsed() > STALLED {
+                            stalled = true;
+                            bail!("nothing has arrived for a while");
+                        }
+                        if last_save.elapsed() > Duration::from_secs(3) && saving.as_ref().is_none_or(|t| t.is_finished()) {
+                            last_save = Instant::now();
+                            saving = Some(arriving.clone().remember());
+                        }
+                    }
+                    note = notes.recv() => match note {
+                        Some(Note::Cancel) => return Ok(None),
+                        Some(Note::Failed) => bail!("they couldn't finish sending it"),
+                        Some(Note::Changed) => {
+                            stalled = true;
+                            bail!("some files changed")
+                        }
+                        _ => bail!("the other device stopped"),
+                    },
+                    _ = wanted(&mut stopped) => {
+                        let _ = wire::put(&mut tx, &Note::Cancel).await;
+                        return Ok(None);
+                    }
+                    _ = wanted(&mut replaced) => {
+                        // They may have stopped this one first. Then their note about it is already on its way.
+                        let note = tokio::time::timeout(Duration::from_millis(500), notes.recv()).await;
+                        if matches!(note, Ok(Some(Note::Cancel))) {
+                            return Ok(None);
+                        }
+                        bail!("they started over");
+                    }
+                }
+            }
+            // Everything is here. Noted first, so that giving it its names can be repeated if the app is closed now.
+            if let Some(t) = saving.take() {
+                let _ = t.await;
+            }
+            arriving.clone().remember().await?;
+            let (a, d) = (arriving.clone(), self.0.downloads.clone());
+            let saved = tokio::task::spawn_blocking(move || a.staging.finish(&d)).await??;
+            {
+                let mut s = self.lock();
+                s.saved.arrived.push(ticket);
+                let extra = s.saved.arrived.len().saturating_sub(200);
+                s.saved.arrived.drain(..extra);
+                self.save(&s);
+            }
+            let _ = wire::put(&mut tx, &Note::Done).await;
+            Ok(Some(saved))
+        }
+        .await;
+
+        self.lock().arriving.remove(&(peer, key));
+        // Pieces of this attempt that are still on their way must not write to files that are finished or handed on.
+        arriving.over.send_replace(true);
+        while !arriving.pieces.lock().unwrap().busy.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if let Some(t) = saving.take() {
+            let _ = t.await;
+        }
+        let lost = result.is_err() && (stalled || conn.close_reason().is_some() || *slot.2.borrow());
+        // Stopped or removed at the same moment.
+        let lost = lost && self.lock().jobs.iter().any(|j| j.view.id == job);
+        if lost {
+            self.lock().broke_off.insert(peer, Instant::now());
+            // Keep what arrived. The sender offers it again as soon as it can.
+            let _ = arriving.clone().remember().await;
+        } else if !matches!(result, Ok(Some(_))) {
+            let a = arriving.clone();
+            tokio::task::spawn_blocking(move || a.staging.discard()).await?;
+        }
+        drop(slot);
+        if let Err(e) = &result
+            && !lost
+        {
+            tracing::debug!("couldn't receive: {e:#}");
+            let _ = wire::put(&mut tx, &Note::Failed).await;
+        }
+        let _ = tx.finish();
+        {
+            let mut s = self.lock();
+            match &result {
+                Ok(None) => s.jobs.retain(|j| j.view.id != job),
+                _ if lost => {
+                    // Stays in sight, so it can be stopped while they are gone.
+                    if let Some(j) = s.jobs.iter_mut().find(|j| j.view.id == job) {
+                        let arrived = j.moved.load(Relaxed);
+                        let (who, title) = (j.view.who.clone(), j.view.title.clone());
+                        *j = paused_job(job, peer, who, title, total, arrived, j.kept.take().unwrap_or_default());
+                        if !contact {
+                            j.view.stage = Stage::Failed;
+                            j.view.error = Some("The connection was lost. It carries on if they send it again.".into());
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(j) = s.jobs.iter_mut().find(|j| j.view.id == job) {
+                        j.running = false;
+                        j.stop = None;
+                        j.kept = None;
+                        match &result {
+                            Ok(Some(saved)) => {
+                                j.view.stage = Stage::Done;
+                                j.view.saved = saved.clone();
+                            }
+                            Err(e) => {
+                                j.view.stage = Stage::Failed;
+                                j.view.error = Some(plain(e));
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                }
+            }
+        }
+        self.touch();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tx.stopped()).await;
+        result.map(|_| ())
+    }
+
+    /// Shows a transfer that could not even begin.
+    fn failed(&self, peer: EndpointId, manifest: &Manifest, size: u64, why: String) {
+        let mut s = self.lock();
+        let id = s.next;
+        s.next += 1;
+        let mut job = new_job(id, peer, s.name_of(&peer), false, files::title(manifest), Stage::Failed);
+        job.view.size = size;
+        job.view.error = Some(why);
+        s.jobs.push(job);
+        drop(s);
+        self.touch();
+    }
+
+    /// A device sends one thing at a time. A new offer from it means that whatever it did before has ended, even
+    /// if this side has not noticed yet. That attempt puts its progress away first, then this one takes over.
+    async fn take_slot(&self, which: (EndpointId, Key)) -> Result<(Slot, watch::Receiver<bool>)> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            {
+                let mut s = self.lock();
+                let mut free = true;
+                for (_, old) in s.slots.iter().filter(|((peer, _), _)| *peer == which.0) {
+                    old.send_replace(true);
+                    free = false;
+                }
+                if free {
+                    let (tx, rx) = watch::channel(false);
+                    s.slots.insert(which, tx);
+                    return Ok((Slot(self.clone(), which, rx.clone()), rx));
+                }
+            }
+            if Instant::now() > deadline {
+                bail!("the transfer before this one is still busy");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Asks the person, unless they already chose to always accept.
+    async fn ask(&self, peer: EndpointId, manifest: &Manifest, size: u64, notes: &mut mpsc::Receiver<Note>, replaced: &mut watch::Receiver<bool>) -> Result<bool> {
+        let (reply, answered) = oneshot::channel();
+        let id = {
+            let mut s = self.lock();
+            let contact = s.saved.contacts.iter().find(|c| c.id == peer && !c.unconfirmed);
+            if contact.is_some_and(|c| c.trusted) {
+                return Ok(true);
+            }
+            let known = contact.is_some();
+            let turned_down = s.declined.get(&peer).is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+            let quiet = s.quiet_until.get(&known.then_some(peer)).is_some_and(|t| Instant::now() < *t);
+            if quiet || (!known && turned_down) {
+                return Ok(false);
+            }
+            let strangers = s.offers.iter().filter(|o| !o.view.contact).count();
+            if s.offers.iter().any(|o| o.view.peer == peer.to_string()) || (!known && strangers >= 5) {
+                bail!("there is already a question open");
+            }
+            let name = s.name_of(&peer);
+            let id = s.next;
+            s.next += 1;
+            s.offers.push(Offer {
+                view: OfferView { id, peer: peer.to_string(), name, contact: known, title: files::title(manifest), files: manifest.files.len(), size },
+                reply,
+            });
+            id
+        };
+        self.touch();
+        let answer = tokio::select! {
+            a = answered => a.ok(),
+            // The sender changed their mind or went away.
+            _ = notes.recv() => None,
+            _ = wanted(replaced) => None,
+        };
+        {
+            let mut s = self.lock();
+            let known = s.knows(&peer);
+            s.offers.retain(|o| o.view.id != id);
+            // Asking and taking it back over and over would keep the window covered. A few in a minute are enough.
+            if !answer.is_some_and(|(yes, _)| yes) {
+                let from = known.then_some(peer);
+                let times = s.bother.entry(from).or_default();
+                times.retain(|t| t.elapsed() < Duration::from_secs(60));
+                times.push(Instant::now());
+                if times.len() >= if known { 6 } else { 3 } {
+                    s.quiet_until.insert(from, Instant::now() + Duration::from_secs(180));
+                }
+            }
+        }
+        self.touch();
+        let Some((yes, always)) = answer else { bail!("withdrawn") };
+        if yes && always {
+            self.befriend(peer);
+            self.set_trusted(&peer.to_string(), true);
+        }
+        Ok(yes)
+    }
+
+    async fn take_piece(&self, peer: EndpointId, mut rx: RecvStream) {
+        let Ok(head) = wire::get::<PieceHead>(&mut rx, SMALL).await else { return };
+        let Some(arriving) = self.lock().arriving.get(&(peer, head.key)).cloned() else {
+            let _ = rx.stop(VarInt::from_u32(0));
+            return;
+        };
+        {
+            let mut p = arriving.pieces.lock().unwrap();
+            if *arriving.over.borrow() {
+                return;
+            }
+            if head.index >= wire::pieces(arriving.staging.layout.total) || has(&p.have, head.index) || !p.busy.insert(head.index) {
+                let _ = rx.stop(VarInt::from_u32(0));
+                return;
+            }
+        }
+        let mut counted = 0;
+        let result = arriving.write_piece(head.index, &mut rx, &mut counted).await;
+        let mut p = arriving.pieces.lock().unwrap();
+        p.busy.remove(&head.index);
+        match result {
+            Ok(()) => {
+                p.have[head.index as usize / 8] |= 1 << (head.index % 8);
+                p.left -= 1;
+                p.touched.extend(arriving.staging.layout.spans(head.index).iter().map(|s| s.file));
+                let _ = arriving.events.send(Ok(()));
+            }
+            Err(e) => {
+                arriving.moved.fetch_sub(counted, Relaxed);
+                // A broken stream just means the connection went. A disk error ends the transfer.
+                if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.raw_os_error().is_some()) {
+                    let _ = arriving.events.send(Err(e.context("couldn't save the file")));
+                }
+            }
+        }
+    }
+}
+
+impl Arriving {
+    async fn write_piece(&self, index: u32, rx: &mut RecvStream, counted: &mut u64) -> Result<()> {
+        let mut over = self.over.subscribe();
+        for span in self.staging.layout.spans(index) {
+            let mut file = Some(self.staging.open(span.file)?);
+            let mut at = span.offset;
+            let end = span.offset + span.len;
+            while at < end {
+                let want = (end - at).min(BLOCK as u64) as usize;
+                let mut block = BytesMut::with_capacity(want);
+                while block.len() < want {
+                    let part = tokio::select! {
+                        part = rx.read_chunk(want - block.len()) => part?.context("cut short")?,
+                        _ = wanted(&mut over) => bail!("too late"),
+                    };
+                    self.moved.fetch_add(part.len() as u64, Relaxed);
+                    *counted += part.len() as u64;
+                    block.extend_from_slice(&part);
+                }
+                let f = file.take().expect("returned by the last write");
+                file = Some(
+                    tokio::task::spawn_blocking(move || files::write_at(&f, &block, at).map(|_| f)).await??,
+                );
+                at += want as u64;
+            }
+        }
+        tokio::select! {
+            more = rx.read_chunk(1) => if more?.is_some() { bail!("too long") },
+            _ = wanted(&mut over) => bail!("too late"),
+        }
+        Ok(())
+    }
+
+    fn remember(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::task::spawn_blocking(move || {
+            let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+            let (have, touched) = {
+                let mut p = self.pieces.lock().unwrap();
+                (p.have.clone(), std::mem::take(&mut p.touched))
+            };
+            if let Err(e) = self.staging.save(&have, &touched) {
+                tracing::warn!("couldn't note progress: {e:#}");
+                self.pieces.lock().unwrap().touched.extend(touched);
+            }
+        })
+    }
+}
+
+struct Outgoing {
+    conn: Connection,
+    key: Key,
+    manifest: Manifest,
+    sources: Vec<PathBuf>,
+    layout: Layout,
+    todo: Vec<u32>,
+    next: AtomicU64,
+}
+
+impl Outgoing {
+    async fn lane(self: Arc<Self>) -> Result<()> {
+        while let Some(&index) = self.todo.get(self.next.fetch_add(1, Relaxed) as usize) {
+            let mut tx = self.conn.open_uni().await?;
+            // Finish older pieces first, so an interruption leaves whole pieces rather than many halves.
+            tx.set_incremental(false)?;
+            if let Err(e) = self.piece(index, &mut tx).await {
+                // Dropping the stream would end it like a finished one.
+                let _ = tx.reset(VarInt::from_u32(0));
+                return Err(e);
+            }
+            tx.finish()?;
+        }
+        Ok(())
+    }
+
+    async fn piece(self: &Arc<Self>, index: u32, tx: &mut SendStream) -> Result<()> {
+        {
+            wire::put(tx, &PieceHead { key: self.key, index }).await?;
+            for span in self.layout.spans(index) {
+                let mut at = span.offset;
+                let end = span.offset + span.len;
+                let mut file = None;
+                while at < end {
+                    let me = self.clone();
+                    let want = (end - at).min(BLOCK as u64) as usize;
+                    let (f, block) = tokio::task::spawn_blocking(move || {
+                        let f = match file {
+                            Some(f) => f,
+                            None => files::open_source(&me.sources[span.file], &me.manifest.files[span.file])?,
+                        };
+                        let meta = &me.manifest.files[span.file];
+                        let mut block = vec![0; want];
+                        if let Err(e) = files::read_at(&f, &mut block, at) {
+                            files::unchanged(&f, meta)?;
+                            return Err(e).with_context(|| format!("couldn't read “{}”", files::short(&meta.path)));
+                        }
+                        // Looked at again before the last bytes go out, so a piece is never half old and half new.
+                        if at + want as u64 == end {
+                            files::unchanged(&f, meta)?;
+                        }
+                        anyhow::Ok((f, block))
+                    })
+                    .await??;
+                    file = Some(f);
+                    tx.write_chunk(Bytes::from(block)).await?;
+                    at += want as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads notes in a task of its own, so that a half-read one is never lost while something else happens.
+fn listen(mut rx: RecvStream) -> mpsc::Receiver<Note> {
+    let (tx, notes) = mpsc::channel(16);
+    tokio::spawn(async move {
+        while let Ok(note) = wire::get::<Note>(&mut rx, SMALL).await {
+            if tx.send(note).await.is_err() {
+                break;
+            }
+        }
+    });
+    notes
+}
+
+/// Resolves when the person presses stop, or the job is taken off the list.
+async fn wanted(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+fn new_job(id: u64, peer: EndpointId, who: String, sending: bool, title: String, stage: Stage) -> Job {
+    Job {
+        view: JobView {
+            id,
+            peer: peer.to_string(),
+            who,
+            sending,
+            title,
+            stage,
+            size: 0,
+            moved: 0,
+            rate: 0,
+            error: None,
+            saved: vec![],
+            skipped: 0,
+        },
+        peer,
+        moved: Arc::default(),
+        clock: None,
+        stop: None,
+        running: false,
+        kept: None,
+    }
+}
+
+fn paused_job(id: u64, peer: EndpointId, who: String, title: String, size: u64, moved: u64, kept: PathBuf) -> Job {
+    let mut job = new_job(id, peer, who, false, title, Stage::Waiting);
+    job.view.size = size;
+    job.moved = Arc::new(AtomicU64::new(moved));
+    job.kept = Some(kept);
+    job
+}
+
+fn tally<K: std::hash::Hash + Eq + Clone>(counts: &mut HashMap<K, usize>, key: &K, by: isize) -> usize {
+    let n = counts.entry(key.clone()).or_default();
+    *n = n.saturating_add_signed(by);
+    let now = *n;
+    if now == 0 {
+        counts.remove(key);
+    }
+    now
+}
+
+/// Names that a person would read as the same.
+fn look_alike(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn finished(stage: Stage) -> bool {
+    matches!(stage, Stage::Done | Stage::Declined | Stage::Failed)
+}
+
+fn title_of(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => one.file_name().map_or_else(|| "Files".into(), |n| n.to_string_lossy().into_owned()),
+        many => format!("{} items", many.len()),
+    }
+}
+
+async fn reply(tx: &mut SendStream, answer: Answer) -> Result<()> {
+    wire::put(tx, &answer).await?;
+    tx.finish()?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), tx.stopped()).await;
+    Ok(())
+}
+
+fn why_not_saved(e: &anyhow::Error) -> String {
+    let denied = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if denied && cfg!(target_os = "macos") {
+        "Toss isn't allowed to use your Downloads folder. Turn it on in System Settings, Privacy & Security, Files & Folders.".into()
+    } else {
+        format!("Couldn't save to Downloads. {}", sentence(e))
+    }
+}
+
+/// Network errors speak of streams and codes. To a person they all mean the same.
+fn plain(e: &anyhow::Error) -> String {
+    use iroh::endpoint::{ConnectionError, ReadError, ReadExactError, WriteError};
+    if e.is::<WriteError>() || e.is::<ReadError>() || e.is::<ReadExactError>() || e.is::<ConnectionError>() {
+        "The other device stopped.".into()
+    } else {
+        sentence(e)
+    }
+}
+
+/// "they only have 2 GB free" becomes "They only have 2 GB free."
+fn sentence(e: &anyhow::Error) -> String {
+    let text = e.to_string();
+    let mut chars = text.chars();
+    let mut out: String = chars.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+    out.push_str(chars.as_str());
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 { format!("{:.1} GB", bytes as f64 / 1e9) } else { format!("{} MB", bytes / 1_000_000) }
+}
+
+fn platform() -> String {
+    std::env::consts::OS.into()
+}
+
+fn nearby(conn: &Connection) -> bool {
+    conn.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Ip(a) if is_local(&a.ip())))
+}
+
+fn relayed(conn: &Connection) -> bool {
+    conn.paths().iter().any(|p| p.is_selected() && p.is_relay())
+}

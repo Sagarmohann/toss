@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Toss</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header data-tauri-drag-region>
+  <button class="more" id="open-settings" aria-label="Settings"><svg viewBox="0 0 20 4" aria-hidden="true"><circle cx="2" cy="2" r="2"/><circle cx="10" cy="2" r="2"/><circle cx="18" cy="2" r="2"/></svg></button>
+</header>
+
+<main id="home">
+  <ul id="people" aria-label="People and devices"></ul>
+  <p id="hint"></p>
+</main>
+
+<section class="cover" id="offer" role="dialog" aria-modal="true" aria-labelledby="offer-title" hidden>
+  <h1 id="offer-title" tabindex="-1"></h1>
+  <p id="offer-note"></p>
+  <div class="pair"><button class="pill" id="no">Decline</button><button class="pill solid" id="yes">Accept</button></div>
+  <label class="check"><input type="checkbox" id="always"><span id="always-text"></span></label>
+</section>
+
+<section class="cover" id="add" role="dialog" aria-modal="true" aria-labelledby="add-title" hidden>
+  <h1 id="add-title">Add someone</h1>
+  <p id="add-note">Send them your link. They stay in your list after that.</p>
+  <button class="pill solid" id="copy">Copy my link</button>
+  <input class="field" id="paste" aria-label="Paste a link you were sent" placeholder="or paste a link you were sent" autocomplete="off" spellcheck="false">
+  <button class="plain" data-close>Done</button>
+</section>
+
+<section class="cover" id="settings" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+  <h1 id="settings-title">Settings</h1>
+  <div class="rows">
+    <label class="row"><span>Your name</span><input id="name" maxlength="40" autocomplete="off" spellcheck="false"></label>
+    <div class="row"><span>Your code</span><span id="code"></span></div>
+    <div class="row"><span id="look-label">Look</span><span class="choice" role="radiogroup" aria-labelledby="look-label"><label><input type="radio" name="look" value="auto"><span>Auto</span></label><label><input type="radio" name="look" value="white"><span>White</span></label><label><input type="radio" name="look" value="black"><span>Black</span></label></span></div>
+    <label class="row"><span>Nearby devices can find me</span><input type="checkbox" class="switch" id="visible"></label>
+  </div>
+  <div class="rows" id="known"></div>
+  <button class="plain" data-close>Done</button>
+</section>
+
+<div id="say" aria-live="polite"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

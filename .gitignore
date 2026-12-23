@@ -1,0 +1,8 @@
+# Local notes
+CLAUDE.md
+AGENTS.md
+
+.DS_Store
+/dist
+/target
+/app/gen/schemas
