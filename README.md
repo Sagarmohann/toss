@@ -9,8 +9,8 @@ Send files and folders of any size straight to someone else's Mac, Windows PC or
 | **Android** (beta) | [Toss.apk](https://github.com/Sagarmohann/toss/releases/latest/download/Toss.apk) | Android 11 or later, 64-bit |
 
 <p align="center">
-  <img src="docs/images/sending.png" width="400" alt="Toss in white, sending a project to Aman, whose circle fills up as it goes.">
-  <img src="docs/images/question.png" width="400" alt="Toss asking whether to accept a project from Priya.">
+  <img src="docs/images/sending.png" width="400" alt="Toss in white, sending a project to Jake, whose circle fills up as it goes.">
+  <img src="docs/images/question.png" width="400" alt="Toss asking whether to accept a project from Emily.">
 </p>
 
 - **It takes the fastest way there is.** On the same Wi-Fi or cable, files stay on your network. Far apart, the two devices talk directly over the internet whenever their networks allow it.

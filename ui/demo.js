@@ -2,7 +2,7 @@
 const person = (id, name, more) => ({ id, name, platform: '', nearby: false, online: true, contact: true, trusted: false, relayed: false, refused: false, tag: null, ...more });
 const view = {
   name: 'My Mac', code: '3F9A 22B1 7C04', hidden: false, offers: [], jobs: [], joined: [], asks: [], agents: null, rules: [], blocked: [],
-  people: [person('p', 'Priya', { nearby: true, trusted: true }), person('s', 'Studio Mac', { nearby: true, contact: false }), person('a', 'Aman'), person('r', 'Rohan', { online: false })],
+  people: [person('p', 'Emily', { nearby: true, trusted: true }), person('s', 'Studio Mac', { nearby: true, contact: false }), person('a', 'Jake'), person('r', 'Ryan', { online: false })],
 };
 let next = 1;
 const push = () => dispatchEvent(new CustomEvent('view', { detail: structuredClone(view) }));
@@ -20,7 +20,7 @@ const does = {
   confirm: a => { const j = view.joined.shift(); if (a.right) view.people.push(person(j.id, j.name)); },
   keep: a => { view.people.find(p => p.id === a.person).contact = true; },
   answer: a => { const o = view.offers.shift(); if (a.yes) start(o.peer, false, o.title, o.size); },
-  add: a => { if (!a.link.startsWith('toss:')) throw "That isn't a Toss invite link. Copy the whole link and paste it again."; view.people.push(person('n' + next++, 'Meera')); return 'Meera'; },
+  add: a => { if (!a.link.startsWith('toss:')) throw "That isn't a Toss invite link. Copy the whole link and paste it again."; view.people.push(person('n' + next++, 'Ashley')); return 'Ashley'; },
   remove: a => { view.people = view.people.filter(p => p.id !== a.person); },
   block: a => { const p = view.people.find(p => p.id === a.person); view.blocked.push({ code: p.id, name: p.name }); view.people = view.people.filter(q => q !== p); }, unblock: a => { view.blocked = view.blocked.filter(b => b.code !== a.code); },
   trust: a => { view.people.find(p => p.id === a.person).trusted = a.trusted; },
@@ -29,4 +29,4 @@ const does = {
   rename: a => { view.name = a.name; }, hide: a => { view.hidden = a.hidden; },
 };
 export async function call(name, args) { const r = does[name]?.(args); if (name !== 'view') setTimeout(push); return structuredClone(r); }
-window.demo = { view, push, agent: (kind = 'send') => { view.asks.push({ id: next++, kind, agent: 'Claude Code', who: 'Aman', code: '8C21 04FE 9A3B', title: 'Report', files: 12, size: 4e7, place: 'Work/Reports', worries: [], always: kind === 'send' ? 'Work/Reports' : null }); push(); }, ask: (peer = 'a') => { const p = view.people.find(p => p.id === peer); view.offers.push({ id: next++, peer, name: p.name, contact: p.contact, title: 'Interview footage', files: 42, size: 2.4e9 }); push(); } };
+window.demo = { view, push, agent: (kind = 'send') => { view.asks.push({ id: next++, kind, agent: 'Claude Code', who: 'Jake', code: '8C21 04FE 9A3B', title: 'Report', files: 12, size: 4e7, place: 'Work/Reports', worries: [], always: kind === 'send' ? 'Work/Reports' : null }); push(); }, ask: (peer = 'a') => { const p = view.people.find(p => p.id === peer); view.offers.push({ id: next++, peer, name: p.name, contact: p.contact, title: 'Interview footage', files: 42, size: 2.4e9 }); push(); } };
