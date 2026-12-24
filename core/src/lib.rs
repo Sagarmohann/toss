@@ -1,14 +1,18 @@
 //! Toss sends files straight from one device to another, nearby or far away.
 
+pub mod agents;
+pub mod cli;
+pub mod door;
 mod files;
+mod mcp;
 mod store;
 #[cfg(test)]
 mod tests;
 mod wire;
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    path::PathBuf,
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -16,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use agents::{Ask, AskView, By, Ended, RuleView};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{Bytes, BytesMut};
 use files::{Layout, Staging};
@@ -51,6 +56,8 @@ pub struct Options {
     pub route: Route,
     /// Only devices using the same word find each other nearby. Normally `NEARBY`.
     pub nearby: String,
+    /// Whether there is a window, or a person at a terminal, to ask before an agent sends something.
+    pub asks: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -97,6 +104,8 @@ pub struct JobView {
     pub saved: Vec<PathBuf>,
     /// Sending: links inside folders, which are left out. Receiving: files that virus protection took away.
     pub skipped: usize,
+    /// The agent that asked for it.
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +131,8 @@ pub struct JoinedView {
     pub id: String,
     pub name: String,
     pub code: String,
+    /// The agent that made the link.
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +156,10 @@ pub struct View {
     pub jobs: Vec<JobView>,
     pub offers: Vec<OfferView>,
     pub joined: Vec<JoinedView>,
+    /// What agents want to do and may not without a click.
+    pub asks: Vec<AskView>,
+    pub agents: Option<bool>,
+    pub rules: Vec<RuleView>,
 }
 
 struct Peer {
@@ -203,6 +218,13 @@ struct State {
     broke_off: HashMap<EndpointId, Instant>,
     refused: HashSet<EndpointId>,
     next: u64,
+    asks: Vec<Ask>,
+    said_no: HashSet<u64>,
+    /// How the last transfers ended, for agents that ask later.
+    ended: VecDeque<Ended>,
+    ended_count: u64,
+    /// When agents sent something without a click.
+    free_sends: Vec<Instant>,
 }
 
 struct Inner {
@@ -210,6 +232,7 @@ struct Inner {
     home: PathBuf,
     downloads: PathBuf,
     nearby: String,
+    asks: bool,
     session: u64,
     /// Lets the window's own thread start work here.
     runtime: tokio::runtime::Handle,
@@ -423,6 +446,7 @@ impl Toss {
             home: options.home,
             downloads: options.downloads,
             nearby: options.nearby,
+            asks: options.asks,
             session: rand::random(),
             runtime: tokio::runtime::Handle::current(),
             state: Mutex::new(State { saved, next: 1, ..State::default() }),
@@ -434,7 +458,8 @@ impl Toss {
             let mut s = me.lock();
             for q in s.saved.queue.clone() {
                 s.next = s.next.max(q.job + 1);
-                let job = new_job(q.job, q.to, s.name_of(&q.to), true, title_of(&q.paths), Stage::Waiting);
+                let mut job = new_job(q.job, q.to, s.name_of(&q.to), true, title_of(&q.paths), Stage::Waiting);
+                job.view.by = q.by.map(|b| b.agent);
                 s.jobs.push(job);
             }
         }
@@ -484,6 +509,14 @@ impl Toss {
 
     pub fn id(&self) -> String {
         self.0.endpoint.id().to_string()
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.0.home
+    }
+
+    pub async fn closed(&self) {
+        self.0.endpoint.closed().await;
     }
 
     /// Hangs up, and waits until half-finished transfers have noted how far they got.
@@ -583,8 +616,11 @@ impl Toss {
                 .contacts
                 .iter()
                 .filter(|c| c.unconfirmed)
-                .map(|c| JoinedView { id: c.id.to_string(), name: c.name.clone(), code: store::code(&c.id) })
+                .map(|c| JoinedView { id: c.id.to_string(), name: c.name.clone(), code: store::code(&c.id), by: c.by.clone() })
                 .collect(),
+            asks: s.asks.iter().map(|a| a.view.clone()).collect(),
+            agents: s.saved.agents.allowed,
+            rules: s.saved.agents.rules.iter().map(|r| RuleView { from: r.from.clone(), to: s.name_of(&r.to) }).collect(),
         }
     }
 
@@ -594,17 +630,21 @@ impl Toss {
             bail!("choose something to send");
         }
         let mut s = self.lock();
-        let id = s.next;
-        s.next += 1;
-        s.jobs.retain(|j| j.peer != to || !finished(j.view.stage));
-        let job = new_job(id, to, s.name_of(&to), true, title_of(&paths), Stage::Waiting);
-        s.jobs.push(job);
-        s.saved.queue.push(Queued { job: id, to, paths, ticket: rand::random() });
-        self.save(&s);
+        let id = s.number();
+        self.queue(&mut s, id, to, paths, None);
         drop(s);
         self.touch();
         self.run_queue(to);
         Ok(id)
+    }
+
+    fn queue(&self, s: &mut State, id: u64, to: EndpointId, paths: Vec<PathBuf>, by: Option<By>) {
+        s.jobs.retain(|j| j.peer != to || !finished(j.view.stage));
+        let mut job = new_job(id, to, s.name_of(&to), true, title_of(&paths), Stage::Waiting);
+        job.view.by = by.as_ref().map(|b| b.agent.clone());
+        s.jobs.push(job);
+        s.saved.queue.push(Queued { job: id, to, paths, ticket: rand::random(), by });
+        self.save(s);
     }
 
     pub fn answer(&self, offer: u64, yes: bool, always: bool) {
@@ -639,10 +679,14 @@ impl Toss {
     }
 
     pub fn invite(&self) -> String {
+        self.invite_by(None, INVITE_DAYS * 86400)
+    }
+
+    fn invite_by(&self, by: Option<String>, seconds: u64) -> String {
         let token: Key = rand::random();
         let mut s = self.lock();
         s.saved.invites.retain(|i| i.until > store::now());
-        s.saved.invites.push(Invite { token, until: store::now() + INVITE_DAYS * 86400 });
+        s.saved.invites.push(Invite { token, until: store::now() + seconds, by });
         self.save(&s);
         store::make_link(self.0.endpoint.id(), token, &s.saved.name)
     }
@@ -662,6 +706,7 @@ impl Toss {
                 trusted: false,
                 token: Some(token),
                 unconfirmed: false,
+                by: None,
             }),
         }
         s.refused.remove(&id);
@@ -679,6 +724,9 @@ impl Toss {
         let mut s = self.lock();
         s.saved.contacts.retain(|c| c.id != id);
         s.saved.queue.retain(|q| q.to != id);
+        // Added again later, they would otherwise get files without a click.
+        s.saved.agents.rules.retain(|r| r.to != id);
+        s.asks.retain(|a| !matches!(&a.what, agents::What::Send { to, .. } if *to == id));
         s.jobs.retain(|j| j.peer != id);
         s.hang_up(|who| *who == id);
         self.save(&s);
@@ -840,7 +888,9 @@ impl Toss {
             let i = s.saved.invites.iter().position(|i| i.token == t && i.until > store::now())?;
             Some(s.saved.invites.remove(i))
         });
-        if invited.is_some() && s.saved.contacts.iter().all(|c| c.id != id) {
+        if let Some(invite) = &invited
+            && s.saved.contacts.iter().all(|c| c.id != id)
+        {
             s.saved.contacts.push(Contact {
                 id,
                 name: hello.name.clone(),
@@ -848,6 +898,7 @@ impl Toss {
                 trusted: false,
                 token: None,
                 unconfirmed: true,
+                by: invite.by.clone(),
             });
         }
         if invited.is_some() {
@@ -1247,6 +1298,10 @@ impl Toss {
                             j.view.error = Some(plain(&e));
                         }
                     }
+                    let ended = finished(j.view.stage).then(|| j.view.clone());
+                    if let Some(job) = ended {
+                        s.log(job);
+                    }
                 }
             }
             me.touch();
@@ -1260,7 +1315,15 @@ impl Toss {
     async fn give(&self, conn: &Connection, q: &Queued, moved: Arc<AtomicU64>, mut stopped: watch::Receiver<bool>) -> Result<Stage> {
         let paths = q.paths.clone();
         self.with_job(q.job, |j| j.view.stage = Stage::Reading);
-        let files::Scan { manifest, sources, skipped } = tokio::task::spawn_blocking(move || files::scan(&paths)).await??;
+        let by = q.by.clone();
+        let scanned = tokio::task::spawn_blocking(move || {
+            let scan = files::scan(&paths)?;
+            if let Some(by) = &by {
+                agents::still_fine(&paths, &scan.manifest, by)?;
+            }
+            anyhow::Ok(scan)
+        });
+        let files::Scan { manifest, sources, skipped } = scanned.await??;
         if *stopped.borrow() {
             return Ok(Stage::Done);
         }
@@ -1363,7 +1426,7 @@ impl Toss {
             return;
         }
         if let Some((name, platform)) = s.peers.get(&id).map(|p| (p.name.clone(), p.platform.clone())) {
-            s.saved.contacts.push(Contact { id, name, platform, trusted: false, token: None, unconfirmed: false });
+            s.saved.contacts.push(Contact { id, name, platform, trusted: false, token: None, unconfirmed: false, by: None });
             self.save(&s);
         }
     }
@@ -1643,6 +1706,10 @@ impl Toss {
                                 j.view.error = Some(plain(e));
                             }
                             Ok(None) => {}
+                        }
+                        let ended = finished(j.view.stage).then(|| j.view.clone());
+                        if let Some(job) = ended {
+                            s.log(job);
                         }
                     }
                 }
@@ -1953,6 +2020,7 @@ fn new_job(id: u64, peer: EndpointId, who: String, sending: bool, title: String,
             error: None,
             saved: vec![],
             skipped: 0,
+            by: None,
         },
         peer,
         moved: Arc::default(),

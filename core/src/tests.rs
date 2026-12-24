@@ -1,5 +1,7 @@
 use std::{fs, path::Path};
 
+use serde_json::{Value, json};
+
 use super::*;
 
 struct Lab(PathBuf, String);
@@ -19,6 +21,7 @@ impl Lab {
             name: name.into(),
             route: Route::LocalOnly,
             nearby: self.1.clone(),
+            asks: true,
         })
         .await
         .unwrap()
@@ -353,7 +356,7 @@ async fn an_unconfirmed_guest_cannot_ask_or_be_trusted() {
 async fn a_second_copy_refuses_to_start() {
     let lab = Lab::new("lock");
     let _a = lab.device("a").await;
-    let again = Options { home: lab.0.join("a"), downloads: lab.inbox("a"), name: "a".into(), route: Route::LocalOnly, nearby: lab.1.clone() };
+    let again = Options { home: lab.0.join("a"), downloads: lab.inbox("a"), name: "a".into(), route: Route::LocalOnly, nearby: lab.1.clone(), asks: false };
     assert_eq!(Toss::start(again).await.err().unwrap().to_string(), "Toss is already running");
 }
 
@@ -550,4 +553,69 @@ async fn both_sides_hear_when_downloads_is_off_limits() {
     assert_eq!(v.jobs[0].error.as_deref(), Some("They couldn't save it."));
     let v = until(&b, |v| v.jobs.iter().any(|j| j.stage == Stage::Failed)).await;
     assert!(v.jobs[0].error.as_ref().unwrap().contains("Downloads"));
+}
+
+async fn act(t: &Toss, what: &str, with: Value) -> Result<Value, agents::No> {
+    let (news, _told) = mpsc::channel(4);
+    t.act("Tester", what, with, news).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_needs_a_click_until_the_person_says_always() {
+    let lab = Lab::new("agent");
+    let (a, b) = lab.pair().await;
+    b.set_trusted(&a.id(), true);
+    let out = lab.0.join("work/out");
+    fs::create_dir_all(&out).unwrap();
+    fs::rename(lab.file("film.mov", 5), out.join("film.mov")).unwrap();
+    let film = json!({ "to": "b", "paths": [out.join("film.mov")], "seconds": 1 });
+
+    // The very first question, then nothing about people before the answer.
+    assert_eq!(act(&a, "list_people", json!({ "seconds": 0 })).await.unwrap_err().code, "waiting_for_approval");
+    a.answer_agent(a.view().asks[0].id, true, false);
+    b.let_agents(true);
+
+    let v = act(&a, "send_files", film.clone()).await.unwrap();
+    assert_eq!(v["state"], "waiting_for_approval");
+    a.answer_agent(a.view().asks[0].id, true, true);
+    let v = act(&a, "check_transfers", json!({ "transfer": v["transfer"], "seconds": 20 })).await.unwrap();
+    assert_eq!(v["state"], "delivered");
+    let got = act(&b, "wait_for_files", json!({ "from": "a", "seconds": 5 })).await.unwrap();
+    assert!(same(&out.join("film.mov"), Path::new(got["files"][0]["saved"][0].as_str().unwrap())));
+    // Nothing new since then.
+    let more = act(&b, "wait_for_files", json!({ "after": got["after"], "seconds": 0 })).await.unwrap();
+    assert_eq!(more["files"], json!([]));
+
+    // Always means without a click, but not for something that looks like a key.
+    let again = act(&a, "send_files", json!({ "to": "b", "paths": [out.join("film.mov")], "seconds": 20 })).await.unwrap();
+    assert_eq!(again["state"], "delivered");
+    fs::write(out.join(".env"), "TOKEN=1").unwrap();
+    let v = act(&a, "send_files", json!({ "to": "b", "paths": [&out], "seconds": 0 })).await.unwrap();
+    assert_eq!(v["state"], "waiting_for_approval");
+    let ask = a.view().asks[0].clone();
+    assert_eq!((ask.worries, ask.always), (vec![".env".to_string()], None));
+    a.answer_agent(ask.id, false, false);
+    assert_eq!(act(&a, "check_transfers", json!({ "transfer": v["transfer"] })).await.unwrap()["state"], "refused_here");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_reach_keys_strangers_or_the_list() {
+    let lab = Lab::new("never");
+    let (a, b) = lab.pair().await;
+    a.let_agents(true);
+    for path in [lab.0.join("a/key"), lab.0.join("a"), dirs::home_dir().unwrap(), "/".into()] {
+        let no = act(&a, "send_files", json!({ "to": "b", "paths": [path], "seconds": 5 })).await.unwrap_err();
+        assert!(["never", "wrong_input"].contains(&no.code.as_str()), "{}", no.text);
+    }
+    assert_eq!(act(&a, "send_files", json!({ "to": "Bob", "paths": ["/x"] })).await.unwrap_err().code, "nobody");
+    let c = lab.device("c").await;
+    let v = act(&a, "add_person", json!({ "link": c.invite(), "seconds": 0 })).await.unwrap();
+    assert_eq!(v["state"], "waiting_for_approval");
+    assert_eq!(a.view().people.iter().filter(|p| p.contact).count(), 1);
+    a.answer_agent(a.view().asks[0].id, false, false);
+    assert_eq!(a.view().people.iter().filter(|p| p.contact).count(), 1);
+    for what in ["answer", "confirm", "set_trusted", "allow", "remove"] {
+        assert_eq!(act(&a, what, json!({})).await.unwrap_err().code, "wrong_input");
+    }
+    drop(b);
 }

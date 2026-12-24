@@ -1,7 +1,7 @@
 // A pretend backend, so the window can be opened in a browser while designing it.
 const person = (id, name, more) => ({ id, name, platform: '', nearby: false, online: true, contact: true, trusted: false, relayed: false, refused: false, tag: null, ...more });
 const view = {
-  name: 'My Mac', code: '3F9A 22B1 7C04', hidden: false, offers: [], jobs: [], joined: [],
+  name: 'My Mac', code: '3F9A 22B1 7C04', hidden: false, offers: [], jobs: [], joined: [], asks: [], agents: null, rules: [],
   people: [person('p', 'Priya', { nearby: true, trusted: true }), person('s', 'Studio Mac', { nearby: true, contact: false }), person('a', 'Aman'), person('r', 'Rohan', { online: false })],
 };
 let next = 1;
@@ -23,7 +23,9 @@ const does = {
   add: a => { if (!a.link.startsWith('toss:')) throw "That isn't a Toss invite link. Copy the whole link and paste it again."; view.people.push(person('n' + next++, 'Meera')); return 'Meera'; },
   remove: a => { view.people = view.people.filter(p => p.id !== a.person); },
   trust: a => { view.people.find(p => p.id === a.person).trusted = a.trusted; },
+  answer_agent: a => { const q = view.asks.shift(); if (q.kind === 'use') view.agents = a.yes; else if (a.yes && q.kind === 'send') start('a', true, q.title, q.size); },
+  let_agents: a => { view.agents = a.allowed; }, forget_rule: a => { view.rules.splice(a.index, 1); },
   rename: a => { view.name = a.name; }, hide: a => { view.hidden = a.hidden; },
 };
 export async function call(name, args) { const r = does[name]?.(args); if (name !== 'view') setTimeout(push); return structuredClone(r); }
-window.demo = { view, push, ask: (peer = 'a') => { const p = view.people.find(p => p.id === peer); view.offers.push({ id: next++, peer, name: p.name, contact: p.contact, title: 'Interview footage', files: 42, size: 2.4e9 }); push(); } };
+window.demo = { view, push, agent: (kind = 'send') => { view.asks.push({ id: next++, kind, agent: 'Claude Code', who: 'Aman', code: '8C21 04FE 9A3B', twin: false, title: 'Report', files: 12, size: 4e7, place: 'Work/Reports', worries: [], always: 'Work/Reports' }); push(); }, ask: (peer = 'a') => { const p = view.people.find(p => p.id === peer); view.offers.push({ id: next++, peer, name: p.name, contact: p.contact, title: 'Interview footage', files: 42, size: 2.4e9 }); push(); } };

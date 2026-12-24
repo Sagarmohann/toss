@@ -38,7 +38,10 @@
     <div class="row"><span>Your code</span><span id="code"></span></div>
     <div class="row"><span id="look-label">Look</span><span class="choice" role="radiogroup" aria-labelledby="look-label"><label><input type="radio" name="look" value="auto"><span>Auto</span></label><label><input type="radio" name="look" value="white"><span>White</span></label><label><input type="radio" name="look" value="black"><span>Black</span></label></span></div>
     <label class="row"><span>Nearby devices can find me</span><input type="checkbox" class="switch" id="visible"></label>
+    <label class="row"><span>AI agents may use Toss</span><input type="checkbox" class="switch" id="agents"></label>
   </div>
+  <div class="rows" id="rules"></div>
+  <button class="act" id="agent-setup">Connect an AI agent</button>
   <div class="rows" id="known"></div>
   <button class="plain" data-close>Done</button>
 </section>

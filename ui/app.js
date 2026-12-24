@@ -15,7 +15,7 @@ const touch = matchMedia('(pointer:coarse)').matches;
 // Windows draws its own title bar, so ours makes room.
 document.documentElement.classList.toggle('framed', !!T && !mac);
 
-let view = { name: '', code: '', hidden: false, people: [], jobs: [], offers: [], joined: [] };
+let view = { name: '', code: '', hidden: false, people: [], jobs: [], offers: [], joined: [], asks: [], agents: null, rules: [] };
 let problem = '';
 
 // ---- Words ----
@@ -220,8 +220,8 @@ addEventListener('keydown', e => { if (e.key === 'Escape' && current && current 
 // Questions take over the window: who used my link, and whether to take files.
 let asked = null, unlock;
 function question() {
-  const j = view.joined[0], o = view.offers[0];
-  const key = j ? `joined ${j.id}` : o ? `offer ${o.id}` : null;
+  const j = view.joined[0], o = view.offers[0], a = view.asks[0];
+  const key = j ? `joined ${j.id}` : o ? `offer ${o.id}` : a ? `ask ${a.id}` : null;
   if (key === asked) return;
   if (!key) {
     asked = null;
@@ -231,11 +231,13 @@ function question() {
   asked = key;
   open('offer');
   $('always').checked = false;
-  $('always').parentElement.hidden = !!j;
+  $('always').parentElement.hidden = !!j || !o && !a.always;
   if (j) {
     set($('offer-title'), `${j.name} used your link`);
-    set($('offer-note'), `Is that who you sent it to? If you aren't sure, ask them for their code. It should be ${j.code}.`);
+    set($('offer-note'), `Is that who you sent it to? If you aren't sure, ask them for their code. It should be ${j.code}.${j.by ? ` ${j.by} made this link.` : ''}`);
     set($('no'), 'No'); set($('yes'), 'Yes, add them');
+  } else if (!o) {
+    agentQuestion(a);
   } else {
     set($('offer-title'), `${o.name} is sending you ${o.title}`);
     const what = `${size(o.size)}${o.files > 1 ? ` in ${o.files.toLocaleString()} files` : ''}. It goes to Downloads.`;
@@ -249,9 +251,27 @@ function question() {
   clearTimeout(unlock);
   unlock = setTimeout(() => { for (const b of [$('yes'), $('no')]) b.disabled = false; }, 500);
 }
+function agentQuestion(a) {
+  if (a.kind === 'use') {
+    set($('offer-title'), `${a.agent} wants to use Toss`);
+    set($('offer-note'), 'It is an AI agent or another program on this computer. It will see who is in your list. Before it sends anything, you are asked.');
+    set($('no'), 'No'); set($('yes'), 'Allow');
+  } else if (a.kind === 'add') {
+    set($('offer-title'), `${a.agent} wants to add ${a.who}`);
+    set($('offer-note'), `Only say yes if you know whose link it is. Their code should be ${a.code}.${a.twin ? ' You already have someone with that name.' : ''}`);
+    set($('no'), 'No'); set($('yes'), 'Yes, add them');
+  } else {
+    set($('offer-title'), `${a.agent} wants to send ${a.title} to ${a.who}`);
+    const worry = a.worries.length ? ` It contains ${a.worries.slice(0, 3).join(', ')}${a.worries.length > 3 ? ' and more' : ''}, which looks like a password or key.` : '';
+    set($('offer-note'), `${size(a.size)}${a.files > 1 ? ` in ${a.files.toLocaleString()} files` : ''} from ${a.place}.${worry}`);
+    set($('always-text'), `Always allow from ${a.always} to ${a.who}`);
+    set($('no'), "Don't send"); set($('yes'), 'Send');
+  }
+}
 function reply(yes) {
   const [kind, id] = asked.split(' ');
   if (kind === 'joined') call('confirm', { person: id, right: yes });
+  else if (kind === 'ask') call('answer_agent', { ask: +id, yes, always: $('always').checked });
   else call('answer', { offer: +id, yes, always: $('always').checked });
 }
 $('yes').onclick = () => reply(true);
@@ -290,10 +310,21 @@ for (const r of document.getElementsByName('look')) {
   r.onchange = () => wear(r.value);
 }
 $('name').onchange = () => call('rename', { name: $('name').value });
+$('agents').onchange = () => call('let_agents', { allowed: $('agents').checked });
+$('agent-setup').onclick = async () => {
+  try { await call('copy_agent_setup'); set($('agent-setup'), 'Copied. Paste it to your agent'); } catch (e) { set($('agent-setup'), String(e)); }
+};
 $('visible').onchange = () => call('hide', { hidden: !$('visible').checked });
 
 function settings() {
   $('visible').checked = !view.hidden;
+  $('agents').checked = !!view.agents;
+  set($('agent-setup'), 'Connect an AI agent');
+  $('rules').replaceChildren(...view.rules.map((r, index) => {
+    const gone = el('button', { className: 'act', textContent: 'Remove' });
+    gone.onclick = async () => { await call('forget_rule', { index }); setTimeout(settings, 200); };
+    return el('div', { className: 'row' }, el('span', { textContent: `Agents may send ${r.from} to ${r.to}` }), gone);
+  }));
   $('known').replaceChildren(...view.people.filter(p => p.contact).map(p => {
     const always = el('input', { type: 'checkbox', className: 'switch', checked: p.trusted });
     always.setAttribute('aria-label', `Always accept from ${p.name}`);

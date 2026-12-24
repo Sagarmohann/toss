@@ -11,7 +11,7 @@ use data_encoding::BASE32_NOPAD;
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
-use crate::{files, wire::Key};
+use crate::{agents::{Agents, By}, files, wire::Key};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Contact {
@@ -28,12 +28,18 @@ pub struct Contact {
     /// They used our invite and we have not said yet whether that is the right person.
     #[serde(default)]
     pub unconfirmed: bool,
+    /// The agent that made the link they used.
+    #[serde(default)]
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Invite {
     pub token: Key,
     pub until: u64,
+    /// The agent that asked for it.
+    #[serde(default)]
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +49,9 @@ pub struct Queued {
     pub paths: Vec<PathBuf>,
     #[serde(default = "rand::random")]
     pub ticket: Key,
+    /// Set when an agent asked for it.
+    #[serde(default)]
+    pub by: Option<By>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -63,6 +72,8 @@ pub struct Saved {
     /// Tickets of what arrived lately, in case the sender did not hear that it did.
     #[serde(default)]
     pub arrived: Vec<Key>,
+    #[serde(default)]
+    pub agents: Agents,
 }
 
 pub fn now() -> u64 {

@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, UserAttentionType, Web
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
-use toss_core::{NEARBY, Options, Route, Stage, Toss, View};
+use toss_core::{agents::Kind, door, NEARBY, Options, Route, Stage, Toss, View};
 
 type Reply<T = ()> = Result<T, String>;
 
@@ -81,6 +81,32 @@ fn remove(toss: State<Toss>, person: String) {
 #[tauri::command]
 fn trust(toss: State<Toss>, person: String, trusted: bool) {
     toss.set_trusted(&person, trusted)
+}
+
+#[tauri::command]
+fn answer_agent(toss: State<Toss>, ask: u64, yes: bool, always: bool) {
+    toss.answer_agent(ask, yes, always)
+}
+
+#[tauri::command]
+fn let_agents(toss: State<Toss>, allowed: bool) {
+    toss.let_agents(allowed)
+}
+
+#[tauri::command]
+fn forget_rule(toss: State<Toss>, index: usize) {
+    toss.forget_rule(index)
+}
+
+/// Text to paste to any agent, which then connects itself.
+#[tauri::command]
+fn copy_agent_setup(app: AppHandle) -> Reply {
+    let toss = toss_core::cli::command_line().map_err(text)?;
+    let words = format!(
+        "Please add the MCP server \"toss\" to your settings, for all projects. It runs on this computer over standard input and output. Command: {} Argument: mcp",
+        toss.display()
+    );
+    app.clipboard().write_text(words).map_err(text)
 }
 
 #[tauri::command]
@@ -159,6 +185,7 @@ async fn follow(app: AppHandle, toss: Toss) {
     let mut asked = 0;
     let mut told = std::collections::HashSet::new();
     let mut joined = std::collections::HashSet::new();
+    let mut wanted = std::collections::HashSet::new();
     let mut awake = None;
     loop {
         let view = toss.view();
@@ -182,6 +209,20 @@ async fn follow(app: AppHandle, toss: Toss) {
         for j in &view.joined {
             if joined.insert(j.id.clone()) {
                 notify(format!("{} used your link", j.name), "Open Toss to add them.".into());
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.request_user_attention(Some(UserAttentionType::Informational));
+                }
+            }
+        }
+        for a in &view.asks {
+            if wanted.insert(a.id) {
+                let body: String = match a.kind {
+                    Kind::Use => "Open Toss to say whether it may.".into(),
+                    Kind::Send => format!("{} for {}. Open Toss to say yes or no.", a.title, a.who),
+                    Kind::Add => format!("Open Toss to say whether to add {}.", a.who),
+                };
+                notify(format!("{} asks to use Toss", a.agent), body);
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.request_user_attention(Some(UserAttentionType::Informational));
@@ -280,6 +321,7 @@ pub fn run() {
                 name: std::env::var("TOSS_NAME").unwrap_or_else(|_| device_name()),
                 route: Route::Best,
                 nearby: std::env::var("TOSS_NEARBY").unwrap_or_else(|_| NEARBY.into()),
+                asks: true,
             };
             // The window comes first. Starting can wait on a question from macOS, and must not leave it blank.
             let app = app.handle().clone();
@@ -287,6 +329,8 @@ pub fn run() {
                 match Toss::start(options).await {
                     Ok(toss) => {
                         app.manage(toss.clone());
+                        #[cfg(desktop)]
+                        tauri::async_runtime::spawn(door::serve(toss.clone(), toss.home().join("door"), false));
                         follow(app, toss).await;
                     }
                     Err(e) => {
@@ -311,7 +355,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            view, send, choose, answer, cancel, copy_invite, add, confirm, keep, remove, trust, rename, hide, show, look
+            view, send, choose, answer, cancel, copy_invite, add, confirm, keep, remove, trust, rename, hide, show, look,
+            answer_agent, let_agents, forget_rule, copy_agent_setup
         ])
         .build(tauri::generate_context!());
     let app = match built {

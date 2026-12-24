@@ -306,9 +306,11 @@ fn safe_name(name: &str) -> Option<String> {
     Some(if out.is_empty() { "_".into() } else { out })
 }
 
-/// Marks that can make "photo-gpj.exe" look like "photo-exe.jpg".
+/// Marks that can make "photo-gpj.exe" look like "photo-exe.jpg", or carry text that only a machine reads.
+/// The joiners 200c and 200d stay, because Hindi, Persian and many emoji need them.
 pub fn is_hidden_mark(c: char) -> bool {
-    matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0d}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 fn safe_path(path: &str) -> Result<PathBuf> {
@@ -701,7 +703,7 @@ fn hide(path: &Path) {
     unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
 }
 
-fn private_folder(path: &Path) -> io::Result<()> {
+pub fn private_folder(path: &Path) -> io::Result<()> {
     if !path.is_dir() {
         fs::create_dir(path)?;
     }
