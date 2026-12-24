@@ -6,7 +6,7 @@ Send files and folders of any size straight to someone else's Mac, Windows PC or
 |---|---|---|
 | **Mac** | [Toss.dmg](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss.dmg) | macOS 12 or later, Apple silicon or Intel |
 | **Windows** | [Toss-Setup.exe](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss-Setup.exe) | Windows 10 or 11, 64-bit |
-| **Android** (beta) | [Toss.apk](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss.apk) | Android 11 or later |
+| **Android** (beta) | [Toss.apk](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss.apk) | Android 11 or later, 64-bit |
 
 <p align="center">
   <img src="docs/images/sending.png" width="400" alt="Toss in white, sending a project to Aman, whose circle fills up as it goes.">
@@ -51,7 +51,7 @@ Toss only runs while it is open, and never stays in the background. Close it in 
 
 Agents on your Mac or PC can send files to people in your list, and wait for files from them. In Toss, open Settings and press **Connect an AI agent**, then paste the text to your agent. It works with any that speaks MCP.
 
-You stay in charge. Toss asks you in its window before an agent may use it at all, and again for everything it wants to send, unless you allowed one folder for one person. Agents can't add people, accept files, or send hidden folders, system folders or your whole home folder.
+You stay in charge. Toss asks you in its window before an agent may use it at all, and again for everything it wants to send, unless you allowed one folder for one person. Agents can't add people, accept files, or pick system folders, your whole home folder, or anything whose name starts with a dot. Hidden files inside a folder they send go along, and Toss warns you about names that look like passwords or keys.
 
 This protects you from an agent that was talked into something. It can't stop a program that already does as it likes under your account.
 

@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.addCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -75,7 +76,9 @@ class MainActivity : TauriActivity() {
             else -> return
         }
         // Another app must not be able to make Toss send Toss's own files, such as its key.
-        take("", uris.filter { it.scheme == "content" && it.authority?.startsWith(packageName) != true })
+        val files = uris.filter { it.scheme == "content" && it.authority?.startsWith(packageName) != true }
+        if (files.isEmpty()) Toast.makeText(this, "Toss sends files, and there is none in this.", Toast.LENGTH_LONG).show()
+        take("", files)
     }
 
     private fun take(to: String, uris: List<Uri>) {

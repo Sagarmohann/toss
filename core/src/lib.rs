@@ -26,7 +26,7 @@ use bytes::{Bytes, BytesMut};
 pub use files::{Documents, Entry, Item};
 use files::{Layout, Source, Staging};
 use iroh::{
-    Endpoint, EndpointId, RelayMode, TransportAddr,
+    Endpoint, EndpointId, RelayMode, TransportAddr, Watcher,
     address_lookup::{self, AddressLookup, EndpointData},
     endpoint::{ConnectOptions, Connection, ConnectionError, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, VarInt, presets},
 };
@@ -197,7 +197,7 @@ struct State {
     open: Vec<(EndpointId, u64, Connection)>,
     nearby: HashSet<EndpointId>,
     /// Devices whose connection turned out to stay on the local network, whether they announced themselves or not.
-    close_by: HashSet<EndpointId>,
+    close_by: HashMap<EndpointId, Instant>,
     dialing: HashSet<EndpointId>,
     jobs: Vec<Job>,
     offers: Vec<Offer>,
@@ -225,8 +225,9 @@ struct State {
     ended_count: u64,
     /// When agents sent something without a click.
     free_sends: Vec<Instant>,
-    /// When the person said no to an agent.
+    /// When the person said no to an agent, and when they were asked.
     refusals: Vec<Instant>,
+    asked: Vec<Instant>,
 }
 
 struct Inner {
@@ -394,6 +395,19 @@ fn is_local(addr: &std::net::IpAddr) -> bool {
     }
 }
 
+/// How long it is remembered that someone was found to be near. Enough to set up the connection once more. After
+/// that they may have gone home, where the setting for near would be slow.
+const CLOSE_BY: Duration = Duration::from_secs(60);
+
+/// At home, IPv4 addresses share all but the last number, and IPv6 addresses their first half.
+fn beside(a: &std::net::IpAddr, b: &std::net::IpAddr) -> bool {
+    match (a.to_canonical(), b.to_canonical()) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => a.is_private() && a.octets()[..3] == b.octets()[..3],
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => !a.is_loopback() && a.segments()[..4] == b.segments()[..4],
+        _ => false,
+    }
+}
+
 impl State {
     /// In the list, and confirmed.
     fn knows(&self, id: &EndpointId) -> bool {
@@ -405,7 +419,7 @@ impl State {
     }
 
     fn is_near(&self, id: &EndpointId) -> bool {
-        self.nearby.contains(id) || self.close_by.contains(id)
+        self.nearby.contains(id) || self.close_by.get(id).is_some_and(|t| t.elapsed() < CLOSE_BY)
     }
 
     fn name_of(&self, id: &EndpointId) -> String {
@@ -635,8 +649,23 @@ impl Toss {
             }
             view
         });
+        let offers = offers.collect();
+        let who = |id: &EndpointId, name: String| match people.iter().find(|p| p.id == id.to_string()).and_then(|p| p.tag.as_ref()) {
+            Some(tag) => format!("{name} {tag}"),
+            None => name,
+        };
+        let asks = s.asks.iter().map(|a| {
+            let mut view = a.view.clone();
+            if let agents::What::Send { to, .. } = &a.what {
+                view.who = who(to, view.who);
+            }
+            view
+        });
+        let asks = asks.collect();
+        let rules = s.saved.agents.rules.iter().map(|r| RuleView { from: agents::short_place(&r.from).into(), to: who(&r.to, s.name_of(&r.to)) });
+        let rules = rules.collect();
         View {
-            offers: offers.collect(),
+            offers,
             name: s.saved.name.clone(),
             code: store::code(&self.0.endpoint.id()),
             hidden: s.saved.hidden,
@@ -649,9 +678,9 @@ impl Toss {
                 .filter(|c| c.unconfirmed)
                 .map(|c| JoinedView { id: c.id.to_string(), name: c.name.clone(), code: store::code(&c.id) })
                 .collect(),
-            asks: s.asks.iter().map(|a| a.view.clone()).collect(),
+            asks,
             agents: s.saved.agents.allowed,
-            rules: s.saved.agents.rules.iter().map(|r| RuleView { from: r.from.clone(), to: s.name_of(&r.to) }).collect(),
+            rules,
             blocked: s.saved.blocked.clone(),
         }
     }
@@ -667,8 +696,8 @@ impl Toss {
         uris.collect()
     }
 
-    /// Only a phone's own system can tell that the network changed. It says so several times in a row, and what
-    /// counts is where the phone is once that is over.
+    /// The news of a change comes several times in a row, and what counts is where the device is once that is over.
+    /// A phone's own system has to tell us.
     pub fn network_changed(&self) {
         let me = self.clone();
         let turn = self.0.moves.fetch_add(1, Relaxed) + 1;
@@ -750,6 +779,8 @@ impl Toss {
             bail!("That's your own link. Send it to someone else.");
         }
         let mut s = self.lock();
+        // Pasting someone's link is a clear wish to reach them.
+        s.saved.blocked.retain(|b| b.code != store::code(&id));
         match s.saved.contacts.iter_mut().find(|c| c.id == id) {
             Some(c) => c.token = Some(token),
             None => s.saved.contacts.push(Contact {
@@ -927,14 +958,19 @@ impl Toss {
     }
 
     fn is_near_ip(&self, ip: &std::net::IpAddr) -> bool {
-        is_local(ip)
-            || match ip.to_canonical() {
-                // At home, IPv6 addresses are public ones that share their first half.
-                std::net::IpAddr::V6(ip) => self.0.endpoint.addr().addrs.iter().any(|own| {
-                    matches!(own, TransportAddr::Ip(std::net::SocketAddr::V6(own)) if own.ip().segments()[..4] == ip.segments()[..4])
-                }),
-                _ => false,
-            }
+        is_local(ip) || self.is_beside(ip)
+    }
+
+    /// Whether an address belongs to a network this device is on as well.
+    fn is_beside(&self, ip: &std::net::IpAddr) -> bool {
+        self.0.endpoint.addr().addrs.iter().any(|own| matches!(own, TransportAddr::Ip(own) if beside(&own.ip(), ip)))
+    }
+
+    /// Somebody counts as nearby if they announce themselves here, or if the connection itself never leaves this
+    /// network. Many routers pass announcements between Wi-Fi and cable in one direction only.
+    fn is_here(&self, s: &State, conn: &Connection) -> bool {
+        s.nearby.contains(&conn.remote_id())
+            || conn.paths().iter().any(|p| matches!(p.remote_addr(), TransportAddr::Ip(a) if self.is_beside(&a.ip())))
     }
 
     /// Whether the way in use right now stays on the local network.
@@ -985,8 +1021,8 @@ impl Toss {
                 conn.close(VarInt::from_u32(USED_LINK), b"used link");
                 bail!("a used invite link");
             }
-            // Being nearby means announcing itself on this network, not just having a private address.
-            if s.saved.hidden || !s.nearby.contains(&id) {
+            // A private address alone says nothing, because every network has those.
+            if s.saved.hidden || !self.is_here(&s, conn) {
                 bail!("a stranger from far away");
             }
             if s.strangers() >= STRANGERS {
@@ -1051,7 +1087,8 @@ impl Toss {
             let greeted = greeted.await;
             me.lock().dialing.remove(&id);
             // Asking again at once only helps when nobody answered.
-            let turned_down = matches!(&greeted, Ok(Err(e)) if e.to_string().contains("closed by peer"));
+            // The long form also names the cause: "connection lost: closed by peer: not allowed".
+            let turned_down = matches!(&greeted, Ok(Err(e)) if format!("{e:#}").contains("closed by peer"));
             match greeted {
                 Ok(Ok((conn, hello))) => return me.connected(conn, hello, token, near).await,
                 Ok(Err(e)) => tracing::debug!("{} is away: {e:#}", id.fmt_short()),
@@ -1085,7 +1122,7 @@ impl Toss {
                     s.refused.remove(&id);
                 }
                 self.save(&s);
-            } else if s.saved.hidden || !s.nearby.contains(&id) {
+            } else if s.saved.hidden || !self.is_here(&s, &conn) {
                 // Hidden or removed while the two devices were still greeting each other.
                 return conn.close(VarInt::from_u32(0), b"hidden");
             }
@@ -1152,7 +1189,7 @@ impl Toss {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if self.is_near_now(&conn) {
                 let mut s = self.lock();
-                s.close_by.insert(id);
+                s.close_by.insert(id, Instant::now());
                 if mine(&s) {
                     s.hang_up(|who| *who == id);
                     drop(s);
@@ -1198,6 +1235,9 @@ impl Toss {
         let mut hidden = self.lock().saved.hidden;
         let mut changes = self.changes();
         let mut elsewhere = self.0.elsewhere.subscribe();
+        let home = |a: &iroh::EndpointAddr| a.ip_addrs().map(|a| a.ip()).filter(|ip| ip.is_ipv4() && is_local(ip)).collect::<BTreeSet<_>>();
+        let mut addrs = self.0.endpoint.watch_addr();
+        let mut here = home(&addrs.get());
         let service = Nearby::default();
         if let Ok(lookup) = self.0.endpoint.address_lookup() {
             lookup.add(service.clone());
@@ -1236,6 +1276,14 @@ impl Toss {
                         None => break,
                     },
                     _ = self.0.endpoint.closed() => return,
+                    // Out of the dock and onto Wi-Fi, for example.
+                    Ok(now) = addrs.updated() => {
+                        let now = home(&now);
+                        if now != here {
+                            here = now;
+                            self.network_changed();
+                        }
+                    }
                     // The search joined the old network and would stay deaf on the new one.
                     _ = elsewhere.changed() => {
                         self.lock().nearby.clear();

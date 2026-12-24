@@ -593,6 +593,17 @@ pub fn staging_dir(downloads: &Path, peer: &str, key: &Key) -> PathBuf {
     downloads.join(".toss").join(&h.finalize().to_hex()[..32])
 }
 
+/// How much of the disk is really in use there. Files that wait for their pieces are full of holes on a Mac.
+fn held_by(dir: &Path) -> u64 {
+    let used = |m: fs::Metadata| {
+        #[cfg(unix)]
+        return std::os::unix::fs::MetadataExt::blocks(&m) * 512;
+        #[cfg(not(unix))]
+        m.len()
+    };
+    fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(used).sum()
+}
+
 impl Staging {
     /// Picks up a transfer that was accepted before. Returns it with the pieces already here.
     pub fn resume(downloads: &Path, peer: &str, key: &Key, manifest: &Manifest) -> Option<(Self, Vec<u8>)> {
@@ -619,43 +630,44 @@ impl Staging {
         let _ = fs::remove_dir_all(&dir);
         private_folder(&downloads.join(".toss"))?;
         let old = reusable(downloads, peer, manifest, &layout);
-        // Looked at first, because Windows sets the room aside as soon as the files get their size.
-        let needed = (layout.total - old.as_ref().map_or(0, |o| o.gained)).saturating_add(SPARE);
+        let mut gone = older_versions(downloads, peer, &title(manifest), &dir);
+        gone.retain(|d| old.as_ref().is_none_or(|o| o.dir != *d));
+        // What earlier attempts hold is used again or given back, so it counts as free. Looked at first, because
+        // Windows sets the room aside as soon as the files get their size.
+        let held: u64 = gone.iter().chain(old.iter().map(|o| &o.dir)).map(|d| held_by(d)).sum();
+        let (free, needed) = (free.saturating_add(held), layout.total.saturating_add(SPARE));
         if free < needed {
             bail!(NoSpace { needed, free });
         }
-        fs::create_dir(&dir)?;
-        if let Some(old) = &old {
-            // From here on its files move away, so its own note is no longer true.
-            fs::remove_file(old.dir.join("state"))?;
-        }
-        for (i, f) in manifest.files.iter().enumerate() {
-            let to = dir.join(i.to_string());
-            match old.as_ref().and_then(|o| Some(o.dir.join(o.files[i]?.to_string()))) {
-                Some(from) => patiently(|| fs::rename(&from, &to))?,
-                None => {
-                    if let Err(e) = File::create(to).and_then(|new| new.set_len(f.size)) {
-                        let _ = fs::remove_dir_all(&dir);
-                        return Err(e.into());
-                    }
-                }
-            }
-        }
-        let agreed = old.as_ref().filter(|_| !asked).map_or(layout.total, |o| o.agreed);
-        let me = Self { dir, peer: peer.into(), agreed, manifest: manifest.clone(), layout };
-        // An earlier version with nothing left to reuse would only lie around.
-        let mut gone = older_versions(downloads, peer, &title(manifest), &me.dir);
-        let have = match old {
-            Some(o) => {
-                gone.push(o.dir);
-                o.have
-            }
-            None => vec![0; (pieces(me.layout.total) as usize).div_ceil(8)],
-        };
-        me.save(&have)?;
         for dir in &gone {
             let _ = fs::remove_dir_all(dir);
         }
+        fs::create_dir(&dir)?;
+        let mut have = vec![0; (pieces(layout.total) as usize).div_ceil(8)];
+        let mut agreed = layout.total;
+        let mut fresh: Vec<usize> = (0..manifest.files.len()).collect();
+        if let Some(old) = old {
+            // From here on its files move away, so its own note is no longer true.
+            fs::remove_file(old.dir.join("state"))?;
+            for (i, from) in old.files.iter().enumerate().filter_map(|(i, f)| Some((i, (*f)?))) {
+                patiently(|| fs::rename(old.dir.join(from.to_string()), dir.join(i.to_string())))?;
+            }
+            fresh.retain(|i| old.files[*i].is_none());
+            let _ = fs::remove_dir_all(&old.dir);
+            if !asked {
+                agreed = old.agreed;
+            }
+            have = old.have;
+            gone.push(old.dir);
+        }
+        for i in fresh {
+            if let Err(e) = File::create(dir.join(i.to_string())).and_then(|new| new.set_len(manifest.files[i].size)) {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(e.into());
+            }
+        }
+        let me = Self { dir, peer: peer.into(), agreed, manifest: manifest.clone(), layout };
+        me.save(&have)?;
         Ok((me, have, gone))
     }
 

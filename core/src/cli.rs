@@ -63,6 +63,18 @@ pub async fn open(app: &Path, door: &Door, mut news: impl FnMut()) {
     } else {
         std::process::Command::new(app)
     };
+    // The app outlives this command and must not keep its pipes open, or whoever reads them waits forever.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+            System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+        };
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: only changes a flag on this program's own handles.
+            unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
     // Standard output may belong to a protocol.
     let _ = start.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let end = Instant::now() + Duration::from_secs(20);

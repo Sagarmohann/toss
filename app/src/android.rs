@@ -305,7 +305,8 @@ pub fn on_event(app: &AppHandle, event: RunEvent) {
 }
 
 pub fn could_not_start(why: &str) {
-    tell_two("news", "Toss couldn't start", why);
+    eprintln!("Toss couldn't start: {why}");
+    tell_two("question", "start", &format!("Toss couldn't start\n{why}"));
 }
 
 // ---- What Kotlin calls ----
@@ -336,7 +337,10 @@ pub extern "system" fn Java_io_github_sagarmohansingh02cloud_toss_Native_picked(
             if let Item::Document { uri, .. } = i
                 && let Ok(file) = open_new(uri)
             {
-                HELD.lock().unwrap().push((uri.clone(), file));
+                // Many apps share everything under the same address, and the newest is the one that is meant.
+                let mut held = HELD.lock().unwrap();
+                held.retain(|(u, _)| u != uri);
+                held.push((uri.clone(), file));
             }
         }
         SHARED.send_replace(items);

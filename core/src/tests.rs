@@ -409,7 +409,9 @@ async fn a_hidden_device_ignores_strangers_and_used_invites() {
 /// A device that speaks the protocol but does not play fair.
 async fn rogue(to: &Toss) -> (Endpoint, Connection) {
     let ep = Endpoint::builder(presets::N0).relay_mode(RelayMode::Disabled).clear_address_lookup().bind().await.unwrap();
-    assert!(greet(&ep, to).await.is_err(), "a device that never announced itself was let in");
+    to.set_hidden(true);
+    assert!(greet(&ep, to).await.is_err(), "a stranger got in while we were hidden");
+    to.set_hidden(false);
     let mdns = MdnsAddressLookup::builder().service_name(&to.0.nearby).build(ep.id()).unwrap();
     ep.address_lookup().unwrap().add(mdns);
     while !to.lock().nearby.contains(&ep.id()) {
@@ -730,4 +732,13 @@ async fn a_blocked_device_is_neither_called_nor_answered() {
     assert!(a.view().people.is_empty(), "forgotten after a restart");
     a.unblock(&b.view().code);
     until(&a, |v| v.people.iter().any(|p| p.nearby && !p.contact)).await;
+}
+
+#[test]
+fn only_addresses_of_the_same_network_are_beside_each_other() {
+    let yes = [("192.168.1.18", "192.168.1.2"), ("::ffff:10.0.0.5", "10.0.0.9"), ("2401:db8:1:2::5", "2401:db8:1:2:aaaa::1")];
+    let no = [("192.168.1.18", "192.168.2.2"), ("203.0.113.5", "203.0.113.9"), ("2401:db8:1:2::5", "2401:db8:1:3::1"), ("10.0.0.5", "2401:db8::1"), ("::1", "::1")];
+    for ((a, b), right) in yes.iter().map(|p| (p, true)).chain(no.iter().map(|p| (p, false))) {
+        assert_eq!(beside(&a.parse().unwrap(), &b.parse().unwrap()), right, "{a} {b}");
+    }
 }

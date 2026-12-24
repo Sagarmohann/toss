@@ -200,7 +200,8 @@ object Bridge {
     /** Opens one received file, or the system's list of downloads. */
     fun show(path: String) {
         val list = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (path.isEmpty() || File(path).isDirectory) { runCatching { app.startActivity(list) }; return }
+        // Only the system's own list may install apps.
+        if (path.isEmpty() || File(path).isDirectory || path.endsWith(".apk", ignoreCase = true)) { runCatching { app.startActivity(list) }; return }
         MediaScannerConnection.scanFile(app, arrayOf(path), null) { _, uri ->
             val view = uri?.let {
                 Intent(Intent.ACTION_VIEW).setDataAndType(it, app.contentResolver.getType(it))

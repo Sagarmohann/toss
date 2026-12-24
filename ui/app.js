@@ -347,7 +347,12 @@ function settings() {
   set($('agent-setup'), 'Connect an AI agent');
   $('rules').replaceChildren(...view.rules.map((r, index) => {
     const gone = el('button', { className: 'act', textContent: 'Remove' });
-    gone.onclick = async () => { await call('forget_rule', { index }); setTimeout(settings, 200); };
+    gone.onclick = async () => {
+      // The others move up, so a second click would hit the wrong one.
+      for (const b of $('rules').querySelectorAll('button')) b.disabled = true;
+      await call('forget_rule', { index });
+      setTimeout(settings, 200);
+    };
     return el('div', { className: 'row' }, el('span', { textContent: `Agents may send ${r.from} to ${r.to}` }), gone);
   }));
   const known = view.people.filter(p => p.contact).map(p => {
