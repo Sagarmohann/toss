@@ -179,8 +179,9 @@ object Bridge {
                 seen.runOnUiThread { seen.askForNotices() }
             }
         } else {
-            service?.finish()
-            if (ended && open == null) { main.removeCallbacks(leave); main.postDelayed(leave, 5_000L) }
+            // The next of several files may be a moment away, and a service can't be started from the background.
+            if (ended) main.postDelayed({ if (!busy) service?.finish() }, 5_000L)
+            if (ended && open == null) { main.removeCallbacks(leave); main.postDelayed(leave, 6_000L) }
         }
     }
 

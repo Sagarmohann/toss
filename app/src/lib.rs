@@ -103,8 +103,8 @@ async fn follow(app: AppHandle, toss: Toss, mut also: impl FnMut(&View)) {
         let _ = app.emit("view", &view);
         also(&view);
         tokio::time::sleep(Duration::from_millis(80)).await;
-        // Looks again now and then even without news, so that staying awake comes to an end.
-        if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(60), changes.changed()).await {
+        // Looks again now and then even without news, so that staying awake and leaving come to an end.
+        if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(10), changes.changed()).await {
             return;
         }
     }

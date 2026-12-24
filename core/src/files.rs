@@ -639,10 +639,10 @@ impl Staging {
         if free < needed {
             bail!(NoSpace { needed, free });
         }
-        for dir in &gone {
-            let _ = fs::remove_dir_all(dir);
-        }
         fs::create_dir(&dir)?;
+        for old in &gone {
+            let _ = fs::remove_dir_all(old);
+        }
         let mut have = vec![0; (pieces(layout.total) as usize).div_ceil(8)];
         let mut agreed = layout.total;
         let mut fresh: Vec<usize> = (0..manifest.files.len()).collect();

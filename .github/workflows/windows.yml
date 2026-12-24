@@ -17,7 +17,19 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
+      - name: Tests
+        run: cargo test --locked -p toss-core --lib -- --test-threads=2
+
+  installer:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -29,8 +41,6 @@ jobs:
           persist-credentials: false
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
-      - name: Tests
-        run: cargo test --locked -p toss-core --lib -- --test-threads=2
       - name: The command
         run: |
           cargo build --locked --release -p toss-core

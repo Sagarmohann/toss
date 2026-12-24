@@ -45,7 +45,7 @@ Toss is free and not registered with Apple, Microsoft or Google, so each system 
 - **Send:** drop files or folders on someone, or click them and choose. On Windows and Android, folders have their own button. On a phone you can also share to Toss from any app, then tap who gets it.
 - **Receive:** press **Accept**. Everything goes to your Downloads folder. Tick **Always accept** for people you trust.
 
-Toss only runs while it is open, and never stays in the background. Close it in the middle of a transfer and it finishes that first, then ends by itself. To send or receive, both of you have Toss open.
+Toss only runs while it is open, and never stays in the background. Close it in the middle of a transfer and it finishes that first, then ends by itself; close it once more to stop right away. To send or receive, both of you have Toss open.
 
 ## For AI agents
 

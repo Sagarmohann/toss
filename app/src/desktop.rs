@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc,
     },
+    time::{Duration, Instant},
 };
 
 use tauri::{AppHandle, Builder, Manager, RunEvent, State, UserAttentionType, WebviewWindow, WindowEvent, Wry};
@@ -111,6 +112,8 @@ fn stay_awake() -> mpsc::Sender<()> {
 
 /// The window was closed while something was moving. Toss ends as soon as that is over.
 static LEAVING: AtomicBool = AtomicBool::new(false);
+/// They have been told so, and closing it once more means now.
+static WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Tells the person what happens while they are looking elsewhere.
 #[derive(Default)]
@@ -120,6 +123,8 @@ struct News {
     joined: HashSet<String>,
     wanted: HashSet<u64>,
     awake: Option<mpsc::Sender<()>>,
+    /// Since when nothing is being shared.
+    quiet: Option<Instant>,
 }
 
 impl News {
@@ -172,8 +177,15 @@ impl News {
             }
         }
 
-        if LEAVING.load(Relaxed) && !toss.is_sharing() {
-            app.exit(0);
+        if toss.is_sharing() {
+            self.quiet = None;
+        } else {
+            WARNED.store(false, Relaxed);
+            // The next of several files may only be a moment away.
+            let quiet = *self.quiet.get_or_insert_with(Instant::now);
+            if LEAVING.load(Relaxed) && quiet.elapsed() > Duration::from_secs(5) {
+                app.exit(0);
+            }
         }
         // The computer shouldn't fall asleep halfway through, nor while the line is down for a while.
         match toss.is_busy() {
@@ -226,11 +238,11 @@ pub fn builder() -> Builder<Wry> {
         .setup(|app| Ok(start(app)?))
         .on_window_event(|window, event| match event {
             // Toss only runs while it is wanted. What is moving may still finish, where the person can see it.
-            WindowEvent::CloseRequested { api, .. } if window.try_state::<Toss>().is_some_and(|t| t.is_sharing()) => {
+            WindowEvent::CloseRequested { api, .. } if window.try_state::<Toss>().is_some_and(|t| t.is_sharing()) && !WARNED.swap(true, Relaxed) => {
                 api.prevent_close();
                 LEAVING.store(true, Relaxed);
                 let _ = window.minimize();
-                let text = "Toss closes by itself when this transfer is over.";
+                let text = "Toss closes by itself when this is over. Close it once more to stop now.";
                 let _ = window.app_handle().notification().builder().title("Still sharing").body(text).show();
             }
             WindowEvent::Destroyed => window.app_handle().exit(0),
