@@ -29,9 +29,6 @@ tauri-plugin-notification = "2.8.1"
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-single-instance = "2.5.5"
 
-[target.'cfg(windows)'.dependencies]
-tauri = { version = "2.13.1", features = ["tray-icon"] }
-
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"
 serde = { version = "1.0.230", features = ["derive"] }

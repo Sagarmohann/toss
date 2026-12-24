@@ -528,6 +528,16 @@ impl Toss {
         })
     }
 
+    /// Whether closing Toss now would interrupt something. A short break counts too, as when a phone changes from
+    /// Wi-Fi to mobile data.
+    pub fn is_sharing(&self) -> bool {
+        self.lock().jobs.iter().any(|j| match j.view.stage {
+            Stage::Reading | Stage::Asking | Stage::Moving => true,
+            Stage::Waiting => j.active.is_some_and(|t| t.elapsed() < Duration::from_secs(120)),
+            _ => false,
+        })
+    }
+
     pub fn id(&self) -> String {
         self.0.endpoint.id().to_string()
     }

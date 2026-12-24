@@ -1,6 +1,6 @@
 //! What a phone does its own way: files that only the system can open, the notification, staying awake.
-//! The other half is Kotlin, in gen/android. The engine belongs to this half and not to the window, so it goes
-//! on when the window is swiped away.
+//! The other half is Kotlin, in gen/android. The engine belongs to this half and not to the window, so what is
+//! moving can finish while another app is in front. After that nothing of Toss keeps running.
 
 use std::{
     collections::HashSet,
@@ -24,7 +24,7 @@ use toss_core::{Documents, Entry, Item, NEARBY, Options, Route, Stage, Toss, Vie
 use crate::{Reply, follow, text, trouble};
 
 static BRIDGE: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
-/// The engine has threads of its own, because the service can need it when there is no window.
+/// The engine has threads of its own, because it goes on for a while when the window is gone.
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().expect("the system gives us threads"));
 type Started = Option<Result<Toss, String>>;
 static ENGINE: LazyLock<watch::Sender<Started>> = LazyLock::new(|| watch::Sender::new(None));
@@ -163,6 +163,7 @@ async fn tell(toss: Toss) {
     let mut kept: Vec<String> = vec![];
     loop {
         let view = toss.view();
+        let busy = toss.is_sharing();
         let offers = view.offers.iter().map(|o| (format!("offer {}", o.id), format!("{} is sending you {}", o.name, o.title), "Open Toss to accept."));
         let joined = view.joined.iter().map(|j| (format!("joined {}", j.id), format!("{} used your link", j.name), "Open Toss to add them."));
         let mut open = HashSet::new();
@@ -179,7 +180,7 @@ async fn tell(toss: Toss) {
                 tell_two("news", &format!("{} {}", if j.sending { "Delivered to" } else { "Received from" }, j.who), &j.title);
             }
         }
-        status(&view, toss.is_busy());
+        status(&view, busy);
 
         // Permissions and open files that nobody waits for any more.
         let mut want = toss.waiting_documents();
@@ -192,7 +193,7 @@ async fn tell(toss: Toss) {
 
         tokio::time::sleep(Duration::from_secs(1)).await;
         // Looks again now and then even without news, so that staying awake comes to an end.
-        if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(60), changes.changed()).await {
+        if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(20), changes.changed()).await {
             return;
         }
     }
@@ -203,7 +204,7 @@ fn status(view: &View, busy: bool) {
     let (moved, size) = moving.iter().fold((0u128, 0u128), |(m, s), j| (m + j.moved as u128, s + j.size as u128));
     let percent = (moved * 100).checked_div(size).unwrap_or(0) as i32;
     let line = match moving.as_slice() {
-        [] => String::new(),
+        [] => if busy { "Waiting for the other side".into() } else { String::new() },
         [j] => format!("{} {} {}", j.title, if j.sending { "to" } else { "from" }, j.who),
         many => format!("{} transfers", many.len()),
     };
@@ -290,7 +291,7 @@ pub fn builder() -> Builder<Wry> {
 
 pub fn on_event(app: &AppHandle, event: RunEvent) {
     match event {
-        // The window may go, the service keeps the engine.
+        // The window may go before a transfer is over. Kotlin ends Toss when nothing moves any more.
         RunEvent::ExitRequested { api, .. } => api.prevent_exit(),
         // Opened again after the window was swiped away.
         RunEvent::ActivityRequested { activity_id, .. } => {

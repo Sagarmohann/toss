@@ -8,60 +8,37 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import kotlin.concurrent.thread
 
-/** Keeps Toss running without its window, so files can still arrive. */
+/** Lets a transfer finish while another app is in front. It lives only as long as something moves. */
 class TossService : Service() {
-    /** The engine can't see this for itself on Android. */
-    private val network = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = Native.networkChanged()
-        override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) = Native.networkChanged()
-        override fun onLost(network: Network) = Native.networkChanged()
-    }
-
     override fun onBind(intent: Intent?) = null
 
-    override fun onCreate() {
-        super.onCreate()
-        Bridge.begin(this)
-        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "quit") { Bridge.quit(); return START_NOT_STICKY }
         val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-        if (runCatching { ServiceCompat.startForeground(this, Notices.READY, Notices.ready(this), type) }.isFailure) {
-            Notices.news(this, "Toss was switched off", "Tap to turn it on again, so files can arrive.")
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (intent?.action != "quit") return START_STICKY
-        thread {
-            Native.stop()
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            Bridge.window?.get()?.finishAndRemoveTask()
-            android.os.Process.killProcess(android.os.Process.myPid())
-        }
+        val started = runCatching { ServiceCompat.startForeground(this, Notices.MOVING, Notices.moving(this), type) }.isSuccess
+        Bridge.arrived(if (started) this else null)
+        if (!started) stopSelf()
         return START_NOT_STICKY
     }
 
-    override fun onDestroy() {
-        runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network) }
-        super.onDestroy()
+    fun finish() {
+        Bridge.arrived(null)
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
+
+    override fun onDestroy() { Bridge.arrived(null); super.onDestroy() }
 }
 
 object Notices {
-    const val READY = 1
-    private var last = Triple("", -1, null as Notification?)
+    const val MOVING = 1
+    private var last = "" to 0
 
     fun channels(c: Context) = manager(c).createNotificationChannels(listOf(
-        NotificationChannel("ready", "Running", NotificationManager.IMPORTANCE_LOW),
+        NotificationChannel("moving", "Progress", NotificationManager.IMPORTANCE_LOW),
         NotificationChannel("news", "Files", NotificationManager.IMPORTANCE_HIGH),
     ))
 
@@ -72,14 +49,15 @@ object Notices {
         .setContentIntent(PendingIntent.getActivity(c, 0,
             Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE))
 
-    @Synchronized fun ready(c: Context, text: String = "", percent: Int = 0): Notification {
-        last.third?.let { if (last.first == text && last.second == percent) return it }
-        val n = base(c, "ready").setOngoing(true).setOnlyAlertOnce(true)
-        if (text.isEmpty()) {
-            val quit = PendingIntent.getService(c, 1, Intent(c, TossService::class.java).setAction("quit"), PendingIntent.FLAG_IMMUTABLE)
-            n.setContentTitle("Toss is ready").addAction(0, "Quit", quit)
-        } else n.setContentTitle(text).setContentText("$percent%").setProgress(100, percent, false)
-        return n.build().also { last = Triple(text, percent, it); manager(c).notify(READY, it) }
+    /** What is going on right now. Shown only while the service runs. */
+    @Synchronized fun moving(c: Context, text: String = last.first, percent: Int = last.second, show: Boolean = false): Notification {
+        val same = last == text to percent
+        last = text to percent
+        val quit = PendingIntent.getService(c, 1, Intent(c, TossService::class.java).setAction("quit"), PendingIntent.FLAG_IMMUTABLE)
+        val n = base(c, "moving").setOngoing(true).setOnlyAlertOnce(true).setContentTitle(text.ifEmpty { "Sending files" })
+            .setContentText("$percent%").setProgress(100, percent, false).addAction(0, "Stop and quit", quit).build()
+        if (show && !same) manager(c).notify(MOVING, n)
+        return n
     }
 
     fun question(c: Context, key: String, title: String, text: String, silent: Boolean) =

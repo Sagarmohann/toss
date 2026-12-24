@@ -5,10 +5,15 @@ import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -16,11 +21,13 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
 import android.system.OsConstants
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
 import java.lang.ref.WeakReference
+import kotlin.concurrent.thread
 
 /** The door to the engine, which is written in Rust. */
 object Native {
@@ -38,9 +45,23 @@ object Bridge {
     private lateinit var awake: PowerManager.WakeLock
     private lateinit var multicast: WifiManager.MulticastLock
     @Volatile var window: WeakReference<MainActivity>? = null
+    @Volatile var service: TossService? = null
+    /** The service was asked for, but Android hasn't started it yet. */
+    @Volatile private var coming = false
+    @Volatile private var busy = false
+    /** The system's file picker is in front, and what it gives has to find Toss again. */
+    @Volatile var picking = false
     private val open get() = window?.get()?.takeIf { it.visible }
+    private val main = Handler(Looper.getMainLooper())
+    private val leave = Runnable { if (open == null && !busy) quit() }
 
-    /** Called by the window and by the service. Whoever is first starts the engine. */
+    /** The engine can't see for itself on Android that the network changed. */
+    private val network = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = Native.networkChanged()
+        override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) = Native.networkChanged()
+        override fun onLost(network: Network) = Native.networkChanged()
+    }
+
     @Synchronized fun begin(context: Context) {
         if (::app.isInitialized) return
         app = context.applicationContext
@@ -50,6 +71,28 @@ object Bridge {
             .createMulticastLock("toss").apply { setReferenceCounted(false) }
         Notices.channels(app)
         Native.start(this)
+        app.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
+    }
+
+    // ---- Coming and going ----
+
+    /** Toss doesn't stay in the background. Out of sight it only finishes what is moving, then it ends. */
+    fun shown(visible: Boolean) {
+        main.removeCallbacks(leave)
+        if (!visible) main.postDelayed(leave, if (picking) 10 * 60_000L else 30_000L)
+        listen()
+    }
+
+    fun quit() {
+        thread {
+            Native.stop()
+            main.post {
+                service?.finish()
+                window?.get()?.finishAndRemoveTask()
+                // Gives the system a moment to take the window and the notification away.
+                main.postDelayed({ android.os.Process.killProcess(android.os.Process.myPid()) }, 500)
+            }
+        }
     }
 
     // ---- For the engine ----
@@ -121,13 +164,27 @@ object Bridge {
         window?.get()?.let { it.runOnUiThread { it.pick(to, folder) } }
     }
 
-    /** `busy` stays true through a short break, so the phone is awake when the other side comes back. */
-    fun status(percent: Int, text: String, busy: Boolean) {
+    /** `now` is true while something moves, and through a short break. Only then a service keeps Toss going. */
+    fun status(percent: Int, text: String, now: Boolean) {
+        val ended = busy && !now
+        busy = now
         // Runs out by itself if the engine ever hangs.
-        if (busy) awake.acquire(10 * 60_000L) else if (awake.isHeld) awake.release()
+        if (now) awake.acquire(10 * 60_000L) else if (awake.isHeld) awake.release()
         listen()
-        Notices.ready(app, text, percent)
+        if (now) {
+            Notices.moving(app, text, percent, service != null)
+            val seen = open
+            if (service == null && !coming && seen != null) {
+                coming = runCatching { ContextCompat.startForegroundService(app, Intent(app, TossService::class.java)) }.isSuccess
+                seen.runOnUiThread { seen.askForNotices() }
+            }
+        } else {
+            service?.finish()
+            if (ended && open == null) { main.removeCallbacks(leave); main.postDelayed(leave, 5_000L) }
+        }
     }
+
+    fun arrived(it: TossService?) { service = it; coming = false }
 
     /** Every multicast packet wakes the phone, so it only listens when somebody looks or something moves. */
     fun listen() {

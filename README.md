@@ -36,7 +36,7 @@ Toss is free and not registered with Apple, Microsoft or Google, so each system 
 **Android**
 
 1. Open `Toss.apk` on the phone and allow your browser to install apps when it asks.
-2. Allow notifications, and allow Toss to run in the background. Otherwise files only arrive while it is on the screen. Some phones also have their own battery settings that close apps; let Toss run there as well.
+2. Open Toss. If you switch to another app, it finishes what is moving and then closes by itself.
 
 ## Use it
 
@@ -45,7 +45,7 @@ Toss is free and not registered with Apple, Microsoft or Google, so each system 
 - **Send:** drop files or folders on someone, or click them and choose. On Windows and Android, folders have their own button. On a phone you can also share to Toss from any app, then tap who gets it.
 - **Receive:** press **Accept**. Everything goes to your Downloads folder. Tick **Always accept** for people you trust.
 
-Closing the window keeps Toss running, so files can still arrive. On a Mac, quit it with ⌘Q. On Windows, right-click its icon near the clock. On Android, press **Quit** in its notification.
+Toss only runs while it is open, and never stays in the background. Close it in the middle of a transfer and it finishes that first, then ends by itself. To send or receive, both of you have Toss open.
 
 ## For AI agents
 

@@ -3,7 +3,10 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    },
 };
 
 use tauri::{AppHandle, Builder, Manager, RunEvent, State, UserAttentionType, WebviewWindow, WindowEvent, Wry};
@@ -106,6 +109,9 @@ fn stay_awake() -> mpsc::Sender<()> {
     hold
 }
 
+/// The window was closed while something was moving. Toss ends as soon as that is over.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
 /// Tells the person what happens while they are looking elsewhere.
 #[derive(Default)]
 struct News {
@@ -166,6 +172,9 @@ impl News {
             }
         }
 
+        if LEAVING.load(Relaxed) && !toss.is_sharing() {
+            app.exit(0);
+        }
         // The computer shouldn't fall asleep halfway through, nor while the line is down for a while.
         match toss.is_busy() {
             true if self.awake.is_none() => self.awake = Some(stay_awake()),
@@ -179,49 +188,7 @@ fn folder(var: &str, usual: Option<PathBuf>, last: &Path) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).or(usual).unwrap_or_else(|| last.into())
 }
 
-/// Windows has no Dock, so a closed window comes back through an icon next to the clock.
-#[cfg(windows)]
-fn tray(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::{
-        menu::{Menu, MenuItem},
-        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    };
-    let open = MenuItem::with_id(app, "open", "Open Toss", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Toss", true, None::<&str>)?;
-    let mut tray = TrayIconBuilder::with_id("toss")
-        .tooltip("Toss")
-        .menu(&Menu::with_items(app, &[&open, &quit])?)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, e| match e.id.as_ref() {
-            "open" => front(app),
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, e| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                front(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        tray = tray.icon(icon.clone());
-    }
-    tray.build(app)?;
-    Ok(())
-}
-
-/// Said once, or people think the app is gone.
-#[cfg(windows)]
-fn still_here(app: &AppHandle) {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        let text = "Files can still arrive. To quit, right-click the Toss icon near the clock.";
-        let _ = app.notification().builder().title("Toss is still running").body(text).show();
-    });
-}
-
 fn start(app: &tauri::App) -> tauri::Result<()> {
-    #[cfg(windows)]
-    tray(app)?;
     let data = app.path().app_local_data_dir()?;
     let options = Options {
         home: folder("TOSS_HOME", Some(data.clone()), &data),
@@ -257,16 +224,18 @@ pub fn builder() -> Builder<Wry> {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| Ok(start(app)?))
-        .on_window_event(|window, event| {
-            // Closing the window leaves the app running, so files can still arrive.
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && cfg!(any(target_os = "macos", windows))
-            {
+        .on_window_event(|window, event| match event {
+            // Toss only runs while it is wanted. What is moving may still finish, where the person can see it.
+            WindowEvent::CloseRequested { api, .. } if window.try_state::<Toss>().is_some_and(|t| t.is_sharing()) => {
                 api.prevent_close();
-                let _ = window.hide();
-                #[cfg(windows)]
-                still_here(window.app_handle());
+                LEAVING.store(true, Relaxed);
+                let _ = window.minimize();
+                let text = "Toss closes by itself when this transfer is over.";
+                let _ = window.app_handle().notification().builder().title("Still sharing").body(text).show();
             }
+            WindowEvent::Destroyed => window.app_handle().exit(0),
+            WindowEvent::Focused(true) => LEAVING.store(false, Relaxed),
+            _ => {}
         })
 }
 
