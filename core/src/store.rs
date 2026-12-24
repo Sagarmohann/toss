@@ -28,18 +28,12 @@ pub struct Contact {
     /// They used our invite and we have not said yet whether that is the right person.
     #[serde(default)]
     pub unconfirmed: bool,
-    /// The agent that made the link they used.
-    #[serde(default)]
-    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Invite {
     pub token: Key,
     pub until: u64,
-    /// The agent that asked for it.
-    #[serde(default)]
-    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

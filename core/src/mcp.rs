@@ -7,14 +7,14 @@
 use std::{
     collections::HashMap,
     io::{BufRead, Read, Write},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::{agents::No, door::Door};
+use crate::{agents::No, cli, door::Door};
 
 const NEW: &str = "2026-07-28";
 const OLD: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -163,35 +163,15 @@ fn answer(id: &Value, new: bool, got: Result<Value, No>) -> Value {
 
 /// Asks the running Toss, and opens the app first if it is closed.
 async fn ask(door: &Door, agent: &str, tool: &str, mut with: Value, mut news: impl FnMut(&str)) -> Result<Value, No> {
-    if !door.is_open().await && wake() {
+    if !door.is_open().await && let Some(app) = cli::app() {
         let began = Instant::now();
-        while !door.is_open().await && began.elapsed() < Duration::from_secs(20) {
-            news("Opening Toss");
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+        cli::open(&app, door, || news("Opening Toss")).await;
         // Clients hang up after a fixed time, and opening the app was part of it.
         if let Some(s) = with["seconds"].as_u64() {
             with["seconds"] = json!(s.saturating_sub(began.elapsed().as_secs()));
         }
     }
     door.call(agent, tool, &with, news).await
-}
-
-fn wake() -> bool {
-    let Ok(me) = std::env::current_exe() else { return false };
-    let mut open = if cfg!(target_os = "macos") {
-        let Some(app) = me.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) else { return false };
-        let mut open = std::process::Command::new("/usr/bin/open");
-        open.arg("-g").arg(app);
-        open
-    } else if cfg!(windows) && me.with_file_name("toss-app.exe").exists() {
-        std::process::Command::new(me.with_file_name("toss-app.exe"))
-    } else {
-        return false;
-    };
-    // Standard output belongs to the protocol.
-    use std::process::Stdio;
-    open.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }
 
 pub async fn serve(door: Door, longest: u64) -> Result<()> {

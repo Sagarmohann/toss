@@ -5,8 +5,8 @@ use std::{
     collections::HashSet,
     fs::OpenOptions,
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
-    process::ExitCode,
+    path::{Path, PathBuf},
+    process::{ExitCode, Stdio},
     time::{Duration, Instant},
 };
 
@@ -18,7 +18,7 @@ use crate::{
     Options, Route, Stage, Toss,
     agents::{self, Kind, No},
     door::{self, Door},
-    mcp,
+    mcp, store,
 };
 
 /// The same folder the app uses, so both have one key and one list.
@@ -37,9 +37,40 @@ toss allow [<folder> <name>]      let agents in; with a folder, let them send fr
 toss mcp [--wait <seconds>]       for AI agents that speak MCP
 toss setup                        how to connect Claude, Codex, Cursor and others
 
+With the Toss app installed, adding people and letting agents in happens in its window.
+At a terminal these questions keep out a mistaken agent, not one that can use a shell as you.
+
 --json prints one line of JSON.   --seconds <n> gives up waiting after that long.
 Ends with 0 done, 1 failed, 2 wrong use, 3 nobody by that name, 4 not allowed here, 5 declined by them,
 6 not over yet, 7 Toss isn't running.";
+
+/// The app this command belongs to, if it does. Its window asks the questions then. A terminal can't, because an
+/// agent with a shell can make one and answer itself.
+pub fn app() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?;
+    let me = me.canonicalize().unwrap_or(me);
+    let near = me.with_file_name(if cfg!(windows) { "toss-app.exe" } else { "toss-app" });
+    let bundle = me.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(PathBuf::from);
+    bundle.or_else(|| near.exists().then_some(near))
+}
+
+/// Opens the app behind everything else, and waits until it answers.
+pub async fn open(app: &Path, door: &Door, mut news: impl FnMut()) {
+    let mut start = if app.extension().is_some_and(|e| e == "app") {
+        let mut open = std::process::Command::new("/usr/bin/open");
+        open.arg("-g").arg(app);
+        open
+    } else {
+        std::process::Command::new(app)
+    };
+    // Standard output may belong to a protocol.
+    let _ = start.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !door.is_open().await && Instant::now() < end {
+        news();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
 
 pub fn knows(args: &[String]) -> bool {
     args.first().is_some_and(|a| COMMANDS.contains(&a.as_str()))
@@ -150,7 +181,11 @@ async fn run(args: Vec<String>) -> Result<u8, No> {
     let shared = a.door.clone().map(PathBuf::from).or(std::env::var_os("TOSS_DOOR").map(PathBuf::from));
     let door = Door(shared.clone().unwrap_or_else(|| home.join("door")));
     let words: Vec<&str> = a.words.iter().map(String::as_str).collect();
+    let app = app();
     match words.as_slice() {
+        ["allow" | "invite" | "add" | "listen", ..] if app.is_some() => {
+            return Err(No::new("not_allowed", "Only the person at this computer can do that, in the Toss window."));
+        }
         [] | ["help" | "--help" | "-h"] => {
             println!("{HELP}");
             return Ok(0);
@@ -179,7 +214,12 @@ async fn run(args: Vec<String>) -> Result<u8, No> {
         _ => {}
     }
 
-    let way = if door.is_open().await {
+    if let Some(app) = &app
+        && !door.is_open().await
+    {
+        open(app, &door, || ()).await;
+    }
+    let way = if app.is_some() || door.is_open().await {
         Way::Door(door)
     } else {
         let toss = Toss::start(Options {
@@ -262,24 +302,41 @@ async fn command(way: &Way, a: &Args, words: &[&str], shared: Option<PathBuf>) -
             show(&v, "Stopped.".into());
             0
         }),
+        ["invite" | "add", ..] if matches!(way, Way::Door(_)) => {
+            Err(No::new("not_allowed", "Stop \"toss listen\" first, so that you can be asked here who it is."))
+        }
         ["add", link] => {
-            let v = way.ask("add_person", json!({ "link": link, "seconds": seconds(300) })).await?;
-            show(&v, if v["state"] == "waiting_for_approval" { "Waiting for an answer in the Toss window.".into() } else { "Added.".into() });
-            Ok(if v["state"] == "waiting_for_approval" { 6 } else { 0 })
+            let Way::Own(toss) = way else { return Err(usage()) };
+            let (id, _, name) = store::read_link(link).map_err(|e| No::new("wrong_input", e.to_string()))?;
+            match at_terminal(&format!("Add {name}, whose code is {}?", store::code(&id))) {
+                Some(true) => {}
+                Some(false) => return Ok(4),
+                None => return Err(No::new("not_allowed", "Only a person at a terminal can add someone.")),
+            }
+            toss.add(link).map_err(failed)?;
+            eprintln!("Looking for {name}...");
+            let mut changes = toss.changes();
+            while !toss.view().people.iter().any(|p| p.contact && p.online && p.id == id.to_string()) {
+                changes.changed().await.map_err(failed)?;
+            }
+            show(&json!({ "state": "added", "name": name }), format!("Added {name}. If they ask, your code is {}.", toss.view().code));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(0)
         }
         ["invite"] => {
-            let v = way.ask("make_invite_link", json!({})).await?;
-            show(&v, text(&v["link"]));
-            // Without the app somebody has to stay here to say who used it.
-            if let Way::Own(toss) = way {
-                eprintln!("Keep this open until they have added you.");
-                let mut changes = toss.changes();
-                let known = toss.view().people.iter().filter(|p| p.contact).count();
-                while toss.view().people.iter().filter(|p| p.contact).count() == known {
-                    changes.changed().await.map_err(failed)?;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+            let Way::Own(toss) = way else { return Err(usage()) };
+            if terminal().is_none() {
+                return Err(No::new("not_allowed", "Somebody has to say here who used the link, so this needs a terminal."));
             }
+            let link = toss.invite();
+            show(&json!({ "link": link }), link.clone());
+            eprintln!("Keep this open until they have added you.");
+            let mut changes = toss.changes();
+            let known = toss.view().people.iter().filter(|p| p.contact).count();
+            while toss.view().people.iter().filter(|p| p.contact).count() == known {
+                changes.changed().await.map_err(failed)?;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
             Ok(0)
         }
         ["listen"] => {
@@ -365,8 +422,7 @@ async fn questions(toss: Toss) {
             let worry = if a.worries.is_empty() { String::new() } else { format!(" It contains {}, which looks like a password or key.", a.worries.join(", ")) };
             let q = match a.kind {
                 Kind::Use => "Let AI agents and commands on this computer see your list and ask to send files?".into(),
-                Kind::Send => format!("{} wants to send {:?} from {:?} to {} ({}): {} files, {} MB.{worry} Send it?", a.agent, a.title, a.place, a.who, a.code, a.files, a.size / 1_000_000),
-                Kind::Add => format!("{} wants to add {}, whose code is {}. Add them?", a.agent, a.who, a.code),
+                Kind::Send => format!("Send {:?} to {} ({})? {} files, {} MB, from {:?}.{worry} Asked for by {:?}.", a.title, a.who, a.code, a.files, a.size / 1_000_000, a.place, a.agent),
             };
             match tokio::task::spawn_blocking(move || at_terminal(&q)).await {
                 Ok(Some(yes)) => toss.answer_agent(a.id, yes, false),

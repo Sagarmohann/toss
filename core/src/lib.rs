@@ -131,8 +131,6 @@ pub struct JoinedView {
     pub id: String,
     pub name: String,
     pub code: String,
-    /// The agent that made the link.
-    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -225,6 +223,8 @@ struct State {
     ended_count: u64,
     /// When agents sent something without a click.
     free_sends: Vec<Instant>,
+    /// When the person said no to an agent.
+    refusals: Vec<Instant>,
 }
 
 struct Inner {
@@ -616,7 +616,7 @@ impl Toss {
                 .contacts
                 .iter()
                 .filter(|c| c.unconfirmed)
-                .map(|c| JoinedView { id: c.id.to_string(), name: c.name.clone(), code: store::code(&c.id), by: c.by.clone() })
+                .map(|c| JoinedView { id: c.id.to_string(), name: c.name.clone(), code: store::code(&c.id) })
                 .collect(),
             asks: s.asks.iter().map(|a| a.view.clone()).collect(),
             agents: s.saved.agents.allowed,
@@ -679,14 +679,10 @@ impl Toss {
     }
 
     pub fn invite(&self) -> String {
-        self.invite_by(None, INVITE_DAYS * 86400)
-    }
-
-    fn invite_by(&self, by: Option<String>, seconds: u64) -> String {
         let token: Key = rand::random();
         let mut s = self.lock();
         s.saved.invites.retain(|i| i.until > store::now());
-        s.saved.invites.push(Invite { token, until: store::now() + seconds, by });
+        s.saved.invites.push(Invite { token, until: store::now() + INVITE_DAYS * 86400 });
         self.save(&s);
         store::make_link(self.0.endpoint.id(), token, &s.saved.name)
     }
@@ -706,7 +702,6 @@ impl Toss {
                 trusted: false,
                 token: Some(token),
                 unconfirmed: false,
-                by: None,
             }),
         }
         s.refused.remove(&id);
@@ -888,9 +883,7 @@ impl Toss {
             let i = s.saved.invites.iter().position(|i| i.token == t && i.until > store::now())?;
             Some(s.saved.invites.remove(i))
         });
-        if let Some(invite) = &invited
-            && s.saved.contacts.iter().all(|c| c.id != id)
-        {
+        if invited.is_some() && s.saved.contacts.iter().all(|c| c.id != id) {
             s.saved.contacts.push(Contact {
                 id,
                 name: hello.name.clone(),
@@ -898,7 +891,6 @@ impl Toss {
                 trusted: false,
                 token: None,
                 unconfirmed: true,
-                by: invite.by.clone(),
             });
         }
         if invited.is_some() {
@@ -1316,10 +1308,11 @@ impl Toss {
         let paths = q.paths.clone();
         self.with_job(q.job, |j| j.view.stage = Stage::Reading);
         let by = q.by.clone();
+        let (rules, own) = (self.lock().rules_for(&q.to), self.0.home.clone());
         let scanned = tokio::task::spawn_blocking(move || {
             let scan = files::scan(&paths)?;
             if let Some(by) = &by {
-                agents::still_fine(&paths, &scan.manifest, by)?;
+                agents::still_fine(&paths, &scan.manifest, by, &rules, &own)?;
             }
             anyhow::Ok(scan)
         });
@@ -1426,7 +1419,7 @@ impl Toss {
             return;
         }
         if let Some((name, platform)) = s.peers.get(&id).map(|p| (p.name.clone(), p.platform.clone())) {
-            s.saved.contacts.push(Contact { id, name, platform, trusted: false, token: None, unconfirmed: false, by: None });
+            s.saved.contacts.push(Contact { id, name, platform, trusted: false, token: None, unconfirmed: false });
             self.save(&s);
         }
     }

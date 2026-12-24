@@ -234,7 +234,7 @@ function question() {
   $('always').parentElement.hidden = !!j || !o && !a.always;
   if (j) {
     set($('offer-title'), `${j.name} used your link`);
-    set($('offer-note'), `Is that who you sent it to? If you aren't sure, ask them for their code. It should be ${j.code}.${j.by ? ` ${j.by} made this link.` : ''}`);
+    set($('offer-note'), `Is that who you sent it to? If you aren't sure, ask them for their code. It should be ${j.code}.`);
     set($('no'), 'No'); set($('yes'), 'Yes, add them');
   } else if (!o) {
     agentQuestion(a);
@@ -249,21 +249,18 @@ function question() {
   // A click or key press meant for something else must not answer a question that just appeared.
   for (const b of [$('yes'), $('no')]) b.disabled = true;
   clearTimeout(unlock);
-  unlock = setTimeout(() => { for (const b of [$('yes'), $('no')]) b.disabled = false; }, 500);
+  unlock = setTimeout(() => { for (const b of [$('yes'), $('no')]) b.disabled = false; }, !j && !o ? 1500 : 500);
 }
+// What an agent calls itself is only its own word, so it never comes first.
 function agentQuestion(a) {
   if (a.kind === 'use') {
-    set($('offer-title'), `${a.agent} wants to use Toss`);
-    set($('offer-note'), 'It is an AI agent or another program on this computer. It will see who is in your list. Before it sends anything, you are asked.');
+    set($('offer-title'), 'Let AI agents use Toss?');
+    set($('offer-note'), `One on this computer asks. It calls itself “${a.agent}”. Agents will see who is in your list. You are asked before they send anything.`);
     set($('no'), 'No'); set($('yes'), 'Allow');
-  } else if (a.kind === 'add') {
-    set($('offer-title'), `${a.agent} wants to add ${a.who}`);
-    set($('offer-note'), `Only say yes if you know whose link it is. Their code should be ${a.code}.${a.twin ? ' You already have someone with that name.' : ''}`);
-    set($('no'), 'No'); set($('yes'), 'Yes, add them');
   } else {
-    set($('offer-title'), `${a.agent} wants to send ${a.title} to ${a.who}`);
+    set($('offer-title'), `Send ${a.title} to ${a.who}?`);
     const worry = a.worries.length ? ` It contains ${a.worries.slice(0, 3).join(', ')}${a.worries.length > 3 ? ' and more' : ''}, which looks like a password or key.` : '';
-    set($('offer-note'), `${size(a.size)}${a.files > 1 ? ` in ${a.files.toLocaleString()} files` : ''} from ${a.place}.${worry}`);
+    set($('offer-note'), `An AI agent asks. It calls itself “${a.agent}”. ${size(a.size)}${a.files > 1 ? ` in ${a.files.toLocaleString()} files` : ''} from ${a.place}.${worry}`);
     set($('always-text'), `Always allow from ${a.always} to ${a.who}`);
     set($('no'), "Don't send"); set($('yes'), 'Send');
   }

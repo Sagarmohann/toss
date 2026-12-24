@@ -608,14 +608,45 @@ async fn an_agent_cannot_reach_keys_strangers_or_the_list() {
         assert!(["never", "wrong_input"].contains(&no.code.as_str()), "{}", no.text);
     }
     assert_eq!(act(&a, "send_files", json!({ "to": "Bob", "paths": ["/x"] })).await.unwrap_err().code, "nobody");
-    let c = lab.device("c").await;
-    let v = act(&a, "add_person", json!({ "link": c.invite(), "seconds": 0 })).await.unwrap();
-    assert_eq!(v["state"], "waiting_for_approval");
-    assert_eq!(a.view().people.iter().filter(|p| p.contact).count(), 1);
-    a.answer_agent(a.view().asks[0].id, false, false);
-    assert_eq!(a.view().people.iter().filter(|p| p.contact).count(), 1);
-    for what in ["answer", "confirm", "set_trusted", "allow", "remove"] {
+    for what in ["answer", "confirm", "set_trusted", "allow", "remove", "add_person", "make_invite_link"] {
         assert_eq!(act(&a, what, json!({})).await.unwrap_err().code, "wrong_input");
     }
     drop(b);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_a_permission_back_stops_what_still_waits() {
+    let lab = Lab::new("back");
+    let (a, b) = lab.pair().await;
+    a.let_agents(true);
+    let out = lab.0.join("work/out");
+    fs::create_dir_all(&out).unwrap();
+    fs::rename(lab.file("film.mov", 5), out.join("film.mov")).unwrap();
+    b.close().await;
+    until(&a, |v| v.people.iter().all(|p| !p.online)).await;
+
+    let film = json!({ "to": "b", "paths": [out.join("film.mov")], "seconds": 0 });
+    let first = act(&a, "send_files", film.clone()).await.unwrap();
+    a.answer_agent(a.view().asks[0].id, true, true);
+    let second = act(&a, "send_files", film.clone()).await.unwrap();
+    let state = async |t: &Value| act(&a, "check_transfers", json!({ "transfer": t["transfer"], "seconds": 0 })).await.map(|v| v["state"].clone()).map_err(|n| n.code);
+    assert_eq!(state(&first).await.unwrap(), "waits_until_they_are_online");
+    assert_eq!(state(&second).await.unwrap(), "waits_until_they_are_online");
+
+    // Without the rule, only what was clicked goes on. With agents switched off, that ends as well.
+    a.forget_rule(0);
+    assert_eq!(state(&first).await.unwrap(), "waits_until_they_are_online");
+    assert_eq!(state(&second).await.unwrap_err(), "gone");
+    a.let_agents(false);
+    assert!(a.view().jobs.is_empty());
+    assert_eq!(act(&a, "send_files", film.clone()).await.unwrap_err().code, "not_allowed");
+
+    // Three times no is enough for a while.
+    a.let_agents(true);
+    for _ in 0..3 {
+        assert_eq!(act(&a, "send_files", film.clone()).await.unwrap()["state"], "waiting_for_approval");
+        a.answer_agent(a.view().asks[0].id, false, false);
+    }
+    assert_eq!(act(&a, "send_files", film).await.unwrap_err().code, "refused_here");
+    assert!(a.view().asks.is_empty());
 }

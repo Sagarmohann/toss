@@ -217,12 +217,10 @@ async fn follow(app: AppHandle, toss: Toss) {
         }
         for a in &view.asks {
             if wanted.insert(a.id) {
-                let body: String = match a.kind {
-                    Kind::Use => "Open Toss to say whether it may.".into(),
-                    Kind::Send => format!("{} for {}. Open Toss to say yes or no.", a.title, a.who),
-                    Kind::Add => format!("Open Toss to say whether to add {}.", a.who),
-                };
-                notify(format!("{} asks to use Toss", a.agent), body);
+                match a.kind {
+                    Kind::Use => notify("An AI agent wants to use Toss".into(), "Open Toss to say whether it may.".into()),
+                    Kind::Send => notify(format!("Send {} to {}?", a.title, a.who), "An AI agent asks. Open Toss to say yes or no.".into()),
+                }
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.request_user_attention(Some(UserAttentionType::Informational));
