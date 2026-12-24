@@ -5,7 +5,7 @@ Send files and folders of any size straight to someone else's Mac, Windows PC or
 | | Download | Needs |
 |---|---|---|
 | **Mac** | [Toss.dmg](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss.dmg) | macOS 12 or later, Apple silicon or Intel |
-| **Windows** | [Toss-Setup.exe](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss-Setup.exe) | Windows 10 or 11, 64-bit |
+| **Windows** (beta) | [Toss-Setup.exe](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss-Setup.exe) | Windows 10 or 11, 64-bit |
 | **Android** (beta) | [Toss.apk](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss.apk) | Android 11 or later, 64-bit |
 
 <p align="center">
