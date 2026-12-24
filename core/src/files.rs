@@ -5,7 +5,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -118,32 +118,93 @@ impl std::fmt::Display for Changed {
 
 impl std::error::Error for Changed {}
 
+/// Something a person chose to send.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)] // A path stays plain text, as it was before phones.
+pub enum Item {
+    Path(PathBuf),
+    /// On a phone, a file or folder that only the system can open. `name` is what the person sees.
+    Document { uri: String, name: String },
+}
+
+/// One thing under a document. The document itself has an empty path.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Entry {
+    pub path: String,
+    #[serde(default)]
+    pub uri: String,
+    #[serde(default)]
+    pub size: u64,
+    /// Nanoseconds since 1970, or 0 if the system doesn't know.
+    #[serde(default)]
+    pub modified: i64,
+    #[serde(default)]
+    pub folder: bool,
+}
+
+/// What the system has to do on a phone. Computers have no need for it.
+pub trait Documents: Send + Sync {
+    fn list(&self, uri: &str) -> io::Result<Vec<Entry>>;
+    fn open(&self, uri: &str) -> io::Result<File>;
+    /// Files written by path are unknown to other apps until the system is told about them.
+    fn publish(&self, paths: &[PathBuf]);
+}
+
+/// Where a file of the list is on this device.
+#[derive(Debug)]
+pub enum Source {
+    Path(PathBuf),
+    /// A phone's list and the file itself often disagree about the time of the last change, so what counts is
+    /// the time the file had when it was first opened.
+    Document(String, OnceLock<i64>),
+}
+
 pub struct Scan {
     pub manifest: Manifest,
-    /// Where each file is on this device.
-    pub sources: Vec<PathBuf>,
+    pub sources: Vec<Source>,
     /// Links that were left out.
     pub skipped: usize,
 }
 
-/// Lists everything under the chosen paths.
-pub fn scan(paths: &[PathBuf]) -> Result<Scan> {
+/// Lists everything under what was chosen.
+pub fn scan(items: &[Item], documents: Option<&dyn Documents>) -> Result<Scan> {
     let mut manifest = Manifest::default();
     let mut sources = Vec::new();
     let mut skipped = 0;
     let mut tops = HashSet::new();
-    for root in paths {
-        let name = root
-            .file_name()
-            .context("choose a file or a folder, not a whole disk")?
-            .to_string_lossy()
-            .into_owned();
+    for item in items {
+        let name = match item {
+            Item::Path(root) => root.file_name().context("choose a file or a folder, not a whole disk")?.to_string_lossy().into_owned(),
+            Item::Document { name, .. } => name.replace('/', "_"),
+        };
         let mut top = name.clone();
         let mut n = 2;
         while !tops.insert(top.to_lowercase()) {
             top = numbered(&name, n);
             n += 1;
         }
+        let root = match item {
+            Item::Path(root) => root,
+            Item::Document { uri, .. } => {
+                let documents = documents.context("this can only be sent from the phone it is on")?;
+                let mut entries = documents.list(uri).map_err(|e| unreadable(e, &top))?;
+                // The same folder has to give the same list every time, or a transfer can't go on after a break.
+                entries.sort_by(|a, b| a.path.cmp(&b.path));
+                if manifest.files.len() + manifest.folders.len() + entries.len() > MAX_ENTRIES {
+                    bail!("there are too many files to send at once; zip the folder first");
+                }
+                for e in entries {
+                    let path = if e.path.is_empty() { top.clone() } else { format!("{top}/{}", e.path) };
+                    if e.folder {
+                        manifest.folders.push(path);
+                    } else {
+                        manifest.files.push(FileMeta { path, size: e.size, modified: e.modified, executable: false });
+                        sources.push(Source::Document(e.uri, OnceLock::new()));
+                    }
+                }
+                continue;
+            }
+        };
         for entry in WalkDir::new(root).follow_root_links(true).sort_by_file_name() {
             let entry = entry.map_err(|e| {
                 let place = e.path().unwrap_or(root).display().to_string();
@@ -171,7 +232,7 @@ pub fn scan(paths: &[PathBuf]) -> Result<Scan> {
                     modified: modified(&meta),
                     executable: is_executable(&meta),
                 });
-                sources.push(entry.path().to_path_buf());
+                sources.push(Source::Path(entry.path().to_path_buf()));
             } else if meta.is_symlink() {
                 skipped += 1;
             }
@@ -187,13 +248,17 @@ pub fn scan(paths: &[PathBuf]) -> Result<Scan> {
 }
 
 /// Opens a file for sending and makes sure it is still the one that was offered.
-pub fn open_source(path: &Path, meta: &FileMeta) -> Result<File> {
-    let file = match File::open(path) {
+pub fn open_source(source: &Source, meta: &FileMeta, documents: Option<&dyn Documents>) -> Result<File> {
+    let opened = match source {
+        Source::Path(path) => File::open(path),
+        Source::Document(uri, _) => documents.ok_or(io::ErrorKind::Unsupported.into()).and_then(|d| d.open(uri)),
+    };
+    let file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => bail!(Changed(short(&meta.path))),
         Err(e) => return Err(unreadable(e, &meta.path)),
     };
-    unchanged(&file, meta)?;
+    unchanged(&file, meta, source)?;
     Ok(file)
 }
 
@@ -202,6 +267,10 @@ pub fn unreadable(e: io::Error, path: &str) -> anyhow::Error {
     let name = short(path);
     if is_in_use(&e) {
         anyhow::anyhow!("“{name}” is open in another program. Close it there, then send again")
+    } else if cfg!(target_os = "android") && e.kind() == io::ErrorKind::PermissionDenied {
+        anyhow::anyhow!("“{name}” can't be read any more. Share or choose it again")
+    } else if cfg!(target_os = "android") && e.kind() == io::ErrorKind::NotSeekable {
+        anyhow::anyhow!("“{name}” is only in the cloud. Save it to the phone first, then send it")
     } else {
         anyhow::Error::new(e).context(format!("couldn't read “{name}”"))
     }
@@ -225,9 +294,14 @@ fn patiently<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-pub fn unchanged(file: &File, meta: &FileMeta) -> Result<()> {
+pub fn unchanged(file: &File, meta: &FileMeta, source: &Source) -> Result<()> {
     let now = file.metadata()?;
-    if now.len() != meta.size || modified(&now) != meta.modified {
+    let when = modified(&now);
+    let offered = match source {
+        Source::Path(_) => meta.modified,
+        Source::Document(_, first) => *first.get_or_init(|| when),
+    };
+    if now.len() != meta.size || when != offered {
         bail!(Changed(short(&meta.path)));
     }
     Ok(())
@@ -279,7 +353,8 @@ fn safe_name(name: &str) -> Option<String> {
         .map(|c| match c {
             '/' | '\\' => '_',
             c if c.is_control() || is_hidden_mark(c) => '_',
-            '<' | '>' | ':' | '"' | '|' | '?' | '*' if cfg!(windows) => '_',
+            // The shared storage of a phone refuses the same ones as Windows.
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' if cfg!(any(windows, target_os = "android")) => '_',
             c => c,
         })
         .collect();
@@ -623,8 +698,17 @@ impl Staging {
         let mut tops: Vec<_> = fs::read_dir(&out)?.collect::<io::Result<_>>()?;
         tops.sort_by_key(|e| e.file_name());
         for top in tops {
-            let to = free_name(downloads, &top.file_name().to_string_lossy());
-            patiently(|| fs::rename(top.path(), &to))?;
+            let name = top.file_name().to_string_lossy().into_owned();
+            let mut to = free_name(downloads, &name);
+            let mut n = 2;
+            while let Err(e) = patiently(|| fs::rename(top.path(), &to)) {
+                // A phone doesn't show the files of other apps, but won't let us take their names either.
+                if !cfg!(target_os = "android") || n > 100 {
+                    return Err(e.into());
+                }
+                to = downloads.join(numbered(&name, n));
+                n += 1;
+            }
             done.push(to);
         }
         self.discard();
@@ -658,7 +742,9 @@ impl Staging {
                 bail!("“{}” is incomplete", short(&f.path));
             }
             mark_received(&from, f.executable);
-            if let Some(when) = UNIX_EPOCH.checked_add(Duration::from_nanos(f.modified.max(0) as u64)) {
+            if f.modified > 0
+                && let Some(when) = UNIX_EPOCH.checked_add(Duration::from_nanos(f.modified as u64))
+            {
                 let _ = file.set_modified(when.min(SystemTime::now()));
             }
             drop(file);
@@ -707,7 +793,8 @@ pub fn private_folder(path: &Path) -> io::Result<()> {
     if !path.is_dir() {
         fs::create_dir(path)?;
     }
-    #[cfg(unix)]
+    // The shared storage of a phone has rules of its own instead of these.
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
@@ -810,7 +897,7 @@ mod tests {
         fs::write(d.join("P/a"), "a").unwrap();
         std::os::unix::fs::symlink("/etc/hosts", d.join("P/link")).unwrap();
         std::os::unix::fs::symlink(d.join("P"), d.join("Shortcut")).unwrap();
-        let s = scan(&[d.join("Shortcut")]).unwrap();
+        let s = scan(&[Item::Path(d.join("Shortcut"))], None).unwrap();
         assert_eq!((s.manifest.files.len(), s.skipped, title(&s.manifest).as_str()), (1, 1, "Shortcut"));
         fs::remove_dir_all(d).unwrap();
     }

@@ -15,16 +15,18 @@ impl Lab {
     }
 
     async fn device(&self, name: &str) -> Toss {
-        Toss::start(Options {
+        Toss::start(self.options(name)).await.unwrap()
+    }
+
+    fn options(&self, name: &str) -> Options {
+        Options {
             home: self.0.join(name),
             downloads: self.inbox(name),
             name: name.into(),
             route: Route::LocalOnly,
             nearby: self.1.clone(),
             asks: true,
-        })
-        .await
-        .unwrap()
+        }
     }
 
     fn inbox(&self, name: &str) -> PathBuf {
@@ -649,4 +651,61 @@ async fn taking_a_permission_back_stops_what_still_waits() {
     }
     assert_eq!(act(&a, "send_files", film).await.unwrap_err().code, "refused_here");
     assert!(a.view().asks.is_empty());
+}
+
+/// Stands in for a phone, whose files are only reached through the system.
+struct Shelf(PathBuf);
+
+impl Documents for Shelf {
+    fn list(&self, uri: &str) -> std::io::Result<Vec<Entry>> {
+        let root = self.0.join(uri);
+        let mut out = vec![Entry { path: String::new(), uri: uri.into(), size: 0, modified: 0, folder: true }];
+        for e in fs::read_dir(&root)? {
+            let (e, name) = e.map(|e| (e.path(), e.file_name().into_string().unwrap()))?;
+            // Phones often give another time in the list than the file itself has.
+            out.push(Entry { path: name.clone(), uri: format!("{uri}/{name}"), size: e.metadata()?.len(), modified: 5_000_000_000, folder: false });
+        }
+        Ok(out)
+    }
+    fn open(&self, uri: &str) -> std::io::Result<fs::File> {
+        fs::File::open(self.0.join(uri))
+    }
+    fn publish(&self, paths: &[PathBuf]) {
+        assert!(paths.iter().all(|p| p.exists()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_sends_a_folder_it_can_only_open_through_the_system() {
+    let lab = Lab::new("phone");
+    let (a, b) = lab.pair().await;
+    a.close().await;
+    drop(a);
+    fs::create_dir_all(lab.0.join("Trip")).unwrap();
+    fs::rename(lab.file("long.mp4", 300), lab.0.join("Trip/long.mp4")).unwrap();
+    fs::write(lab.0.join("Trip/note.txt"), "hello").unwrap();
+
+    let shelf = Arc::new(Shelf(lab.0.clone()));
+    let phone = Toss::start_with(lab.options("a"), Some(shelf.clone())).await.unwrap();
+    until(&phone, |v| v.people.iter().any(|p| p.online)).await;
+    phone.send_items(&b.id(), vec![Item::Document { uri: "Trip".into(), name: "Trip".into() }]).unwrap();
+    accept_next(&b, false).await;
+    until(&b, |v| v.jobs.iter().any(|j| j.moved > 60 << 20)).await;
+    phone.close().await;
+    drop(phone);
+
+    // What was waiting is still known after a restart, and goes on instead of starting over.
+    let phone = Toss::start_with(lab.options("a"), Some(shelf)).await.unwrap();
+    assert_eq!(phone.waiting_documents(), ["Trip"]);
+    until(&b, |v| v.jobs.iter().any(|j| j.stage == Stage::Done)).await;
+    assert!(same(&lab.0.join("Trip/long.mp4"), &lab.inbox("b").join("Trip/long.mp4")));
+    assert_eq!(fs::read(lab.inbox("b").join("Trip/note.txt")).unwrap(), b"hello");
+}
+
+#[test]
+fn a_queue_from_before_phones_still_loads() {
+    let old: Vec<Item> = serde_json::from_str(r#"["/Users/sam/film.mov"]"#).unwrap();
+    assert_eq!(old, [Item::Path("/Users/sam/film.mov".into())]);
+    let new = vec![Item::Document { uri: "content://x".into(), name: "IMG".into() }];
+    assert_eq!(serde_json::from_str::<Vec<Item>>(&serde_json::to_string(&new).unwrap()).unwrap(), new);
 }

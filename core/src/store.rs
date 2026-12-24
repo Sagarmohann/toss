@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -11,7 +11,11 @@ use data_encoding::BASE32_NOPAD;
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
-use crate::{agents::{Agents, By}, files, wire::Key};
+use crate::{
+    agents::{Agents, By},
+    files::{self, Item},
+    wire::Key,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Contact {
@@ -40,7 +44,7 @@ pub struct Invite {
 pub struct Queued {
     pub job: u64,
     pub to: EndpointId,
-    pub paths: Vec<PathBuf>,
+    pub paths: Vec<Item>,
     #[serde(default = "rand::random")]
     pub ticket: Key,
     /// Set when an agent asked for it.

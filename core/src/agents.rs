@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::{JobView, PersonView, Stage, State, Toss, files, store, wire::Manifest};
+use crate::{Item, JobView, PersonView, Stage, State, Toss, files, store, wire::Manifest};
 
 const USUAL_WAIT: u64 = 45;
 /// So many sends without a click in ten minutes, then the person is asked again.
@@ -385,7 +385,9 @@ impl Toss {
         let (own, free) = (vec![self.0.home.clone()], rules.clone());
         let looking = tokio::task::spawn_blocking(move || look(with.paths, &own, &free));
         let slow = "Toss is still counting those files, or the system is asking the person whether Toss may read that folder. Nothing was sent. Try again in a moment.";
-        let seen = match tokio::time::timeout_at(p.until.into(), looking).await {
+        // Even who doesn't want to wait for the end has to wait for this.
+        let look_until = p.until.max(Instant::now() + Duration::from_secs(5));
+        let seen = match tokio::time::timeout_at(look_until.into(), looking).await {
             Ok(done) => done.map_err(|_| No::new("failed", "Toss couldn't read those files."))??,
             Err(_) => return Err(No::new("slow", slow)),
         };
@@ -400,7 +402,7 @@ impl Toss {
             if free && calm {
                 s.free_sends.push(Instant::now());
                 let id = s.number();
-                self.queue(&mut s, id, to, seen.paths, Some(By { agent, worries: vec![], size: None }));
+                self.queue(&mut s, id, to, items(seen.paths), Some(By { agent, worries: vec![], size: None }));
                 drop(s);
                 self.touch();
                 self.run_queue(to);
@@ -475,7 +477,7 @@ impl Toss {
                 if let Some(from) = folder.filter(|_| always) {
                     s.saved.agents.rules.push(Rule { from, to });
                 }
-                self.queue(&mut s, ask, to, paths, Some(By { agent: view.agent, worries, size: Some(view.size) }));
+                self.queue(&mut s, ask, to, items(paths), Some(By { agent: view.agent, worries, size: Some(view.size) }));
                 drop(s);
                 self.run_queue(to);
             }
@@ -507,7 +509,7 @@ impl Toss {
             let gone = s.saved.agents.rules.remove(index);
             let free = s.rules_for(&gone.to);
             let relied = s.saved.queue.iter().filter(|q| q.to == gone.to && q.by.as_ref().is_some_and(|b| b.size.is_none()));
-            over.extend(relied.filter(|q| !covered(&q.paths, &free)).map(|q| q.job));
+            over.extend(relied.filter(|q| !covered(&paths(&q.paths), &free)).map(|q| q.job));
         }
         self.save(&s);
         drop(s);
@@ -535,6 +537,15 @@ pub fn allow(home: &Path, rule: Option<(&Path, &str)>) -> Result<()> {
         }
     }
     store::save(home, &saved)
+}
+
+fn items(paths: Vec<PathBuf>) -> Vec<Item> {
+    paths.into_iter().map(Item::Path).collect()
+}
+
+/// Agents only ever send by path.
+fn paths(items: &[Item]) -> Vec<PathBuf> {
+    items.iter().filter_map(|i| if let Item::Path(p) = i { Some(p.clone()) } else { None }).collect()
 }
 
 fn covered(paths: &[PathBuf], rules: &[PathBuf]) -> bool {
@@ -616,13 +627,14 @@ fn look(paths: Vec<PathBuf>, own: &[PathBuf], free: &[PathBuf]) -> Result<Seen, 
         }
         real.push(r);
     }
-    let scan = files::scan(&real).map_err(|e| No::new("failed", format!("Toss couldn't read that: {e}.")))?;
+    let scan = files::scan(&items(real.clone()), None).map_err(|e| No::new("failed", format!("Toss couldn't read that: {e}.")))?;
     let size = scan.manifest.total().map_err(|e| No::new("failed", e.to_string()))?;
     Ok(Seen { title: files::title(&scan.manifest), files: scan.manifest.files.len(), size, worries: worries(&scan.manifest), paths: real })
 }
 
 /// Looked at again right before sending, which can be days later.
-pub fn still_fine(paths: &[PathBuf], manifest: &Manifest, by: &By, rules: &[PathBuf], own: &Path) -> Result<()> {
+pub fn still_fine(items: &[Item], manifest: &Manifest, by: &By, rules: &[PathBuf], own: &Path) -> Result<()> {
+    let paths = &paths(items);
     if paths.iter().any(|p| p.canonicalize().ok().as_ref() != Some(p)) {
         bail!("the files were moved after you allowed this");
     }

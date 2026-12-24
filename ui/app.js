@@ -11,12 +11,15 @@ const el = (tag, props = {}, ...kids) => {
 };
 const mac = /Mac/.test(navigator.userAgent) && !/iPhone|iPad/.test(navigator.userAgent);
 const windows = /Windows/.test(navigator.userAgent);
+const phone = /Android/.test(navigator.userAgent);
 const touch = matchMedia('(pointer:coarse)').matches;
 // Windows draws its own title bar, so ours makes room.
-document.documentElement.classList.toggle('framed', !!T && !mac);
+document.documentElement.classList.toggle('framed', !!T && !mac && !phone);
 
 let view = { name: '', code: '', hidden: false, people: [], jobs: [], offers: [], joined: [], asks: [], agents: null, rules: [] };
 let problem = '';
+// What another app shared into Toss on a phone. The next tap on someone sends it.
+let handed = null;
 
 // ---- Words ----
 
@@ -103,9 +106,9 @@ function draw() {
     c.li.classList.toggle('asking', j?.stage === 'asking' || j?.stage === 'reading');
     c.li.style.setProperty('--full', !j ? '0%' : moving ? `${j.size ? j.moved / j.size * 100 : 0}%` : j.stage === 'done' ? '100%' : '0%');
     // On a Mac one picker takes files and folders alike. Elsewhere a click on the person is for files.
-    const folders = !j && !mac && !touch && !p.refused;
+    const folders = !j && !mac && (phone || !touch) && !p.refused && !handed;
     c.act.hidden = !folders && (!j || (j.stage === 'done' && j.sending && p.contact) || j.stage === 'declined');
-    if (!c.sure) set(c.act, !j ? 'Send a folder' : active(j) ? 'Stop' : keepable(p, j) ? 'Keep in my list' : j.stage === 'done' ? (mac ? 'Show in Finder' : 'Show files') : 'OK');
+    if (!c.sure) set(c.act, !j ? 'Send a folder' : active(j) ? 'Stop' : keepable(p, j) ? 'Keep in my list' : j.stage === 'done' ? (mac ? 'Show in Finder' : phone ? 'Open' : 'Show files') : 'OK');
     if (j) speak(p, j);
     if (j && (j.stage === 'declined' || (j.stage === 'done' && j.sending))) fade(j.id, keepable(p, j) ? 30 : 6);
     wanted.push(c.li);
@@ -142,18 +145,19 @@ function hint() {
   const failed = view.jobs.find(j => j.stage === 'failed');
   const slow = view.people.find(p => p.relayed && jobOf(p.id)?.stage === 'moving');
   const refused = view.people.find(p => p.refused);
-  const text = problem || (failed ? `${failed.who}: ${failed.error}` : '')
+  const text = problem || (handed ? `Tap who gets ${handed}.` : '') || (failed ? `${failed.who}: ${failed.error}` : '')
     || (refused ? `Ask ${refused.name} for a new link, then press Add and paste it.` : '')
     || (slow ? `Can't reach ${slow.name} directly, so this will be very slow. Another Wi-Fi or a phone hotspot often fixes it.` : '')
     || (!view.people.length ? 'Open Toss on a computer near you and it shows up here. For anyone further away, press Add.' : '')
     || (!view.people.some(p => p.nearby) && lonely ? nobody : '')
-    || (touch ? 'Tap someone to send them files.' : 'Drop files or folders on someone, or click them.');
+    || (phone || touch ? 'Tap someone to send them files.' : 'Drop files or folders on someone, or click them.');
   set(h, text);
 }
 
 // Nobody nearby after a while can mean that macOS was told to keep Toss off the local network.
 const nobody = windows
   ? 'Nobody nearby. If someone should be, run the Toss installer again and choose Yes when Windows asks.'
+  : phone ? 'Nobody nearby. If someone should be, check that both of you are on the same Wi-Fi.'
   : 'Nobody nearby. If someone should be, check that Local Network is on for Toss in System Settings, Privacy & Security.';
 let lonely = false;
 setTimeout(() => { lonely = true; hint(); }, 20000);
@@ -170,6 +174,11 @@ function report(e) {
 
 async function choose(id, folder = false) {
   try { await call('choose', { to: id, folder }); } catch (e) { report(e); }
+  if (handed) look();
+}
+async function look() {
+  handed = await call('shared', { forget: false }).catch(() => null);
+  draw();
 }
 
 function target(x, y) {
@@ -202,7 +211,8 @@ function open(id) {
   $(id).hidden = false;
   $('home').inert = true;
   $('open-settings').hidden = true;
-  if (id === 'add') { set($('copy'), 'Copy my link'); set($('add-note'), 'Send them your link. They stay in your list after that.'); $('paste').value = ''; $('copy').focus(); }
+  bars();
+  if (id === 'add') { set($('copy'), phone ? 'Send my link' : 'Copy my link'); set($('add-note'), 'Send them your link. They stay in your list after that.'); $('paste').value = ''; $('copy').focus(); }
   if (id === 'settings') { $('name').value = view.name; set($('code'), view.code); settings(); $('settings').querySelector('[data-close]').focus(); }
 }
 function close() {
@@ -211,8 +221,16 @@ function close() {
   current = null;
   $('home').inert = false;
   $('open-settings').hidden = false;
+  bars();
   before?.focus?.();
 }
+// Android's back button. Says whether there was something here to close.
+window.back = () => {
+  if (handed) { handed = null; call('shared', { forget: true }); draw(); return true; }
+  if (!current || current === 'offer') return false;
+  close();
+  return true;
+};
 $('open-settings').onclick = () => open('settings');
 document.querySelectorAll('[data-close]').forEach(b => b.onclick = close);
 addEventListener('keydown', e => { if (e.key === 'Escape' && current && current !== 'offer') close(); });
@@ -277,8 +295,8 @@ $('no').onclick = () => reply(false);
 $('copy').onclick = async () => {
   try {
     await call('copy_invite');
-    set($('copy'), 'Copied');
-    set($('add-note'), 'Now paste it to them in any chat. It works for one person, for 3 days. Only send it to them.');
+    if (!phone) set($('copy'), 'Copied');
+    set($('add-note'), `${phone ? '' : 'Now paste it to them in any chat. '}It works for one person, for 3 days. Only send it to them.`);
   } catch (e) { set($('add-note'), String(e)); }
 };
 async function join() {
@@ -294,16 +312,24 @@ async function join() {
 $('paste').onpaste = () => setTimeout(join);
 $('paste').onkeydown = e => { if (e.key === 'Enter') join(); };
 
-const look = localStorage.look || 'auto';
+const worn = () => localStorage.look || 'auto';
 function wear(value) {
   localStorage.look = value;
   if (value === 'auto') delete document.documentElement.dataset.look;
   else document.documentElement.dataset.look = value;
-  call('look', { value }).catch(() => {});
+  if (phone) bars(); else call('look', { value }).catch(() => {});
 }
-wear(look);
+// On a phone the clock has to stay readable, also while a question turns the window over.
+const dim = matchMedia('(prefers-color-scheme:dark)');
+function bars() {
+  if (!phone) return;
+  const dark = worn() === 'black' || (worn() === 'auto' && dim.matches);
+  call('look', { value: dark !== (current === 'offer') ? 'dark' : 'light' }).catch(() => {});
+}
+dim.addEventListener('change', bars);
+wear(worn());
 for (const r of document.getElementsByName('look')) {
-  r.checked = r.value === look;
+  r.checked = r.value === worn();
   r.onchange = () => wear(r.value);
 }
 $('name').onchange = () => call('rename', { name: $('name').value });
@@ -311,6 +337,8 @@ $('agents').onchange = () => call('let_agents', { allowed: $('agents').checked }
 $('agent-setup').onclick = async () => {
   try { await call('copy_agent_setup'); set($('agent-setup'), 'Copied. Paste it to your agent'); } catch (e) { set($('agent-setup'), String(e)); }
 };
+// Agents work on computers. A phone is someone in their list.
+for (const id of ['agents', 'agent-setup']) (id === 'agents' ? $(id).parentElement : $(id)).hidden = phone;
 $('visible').onchange = () => call('hide', { hidden: !$('visible').checked });
 
 function settings() {
@@ -344,7 +372,8 @@ function update(v) { view = v; draw(); }
 if (T) {
   await T.event.listen('view', e => update(e.payload));
   await T.event.listen('trouble', e => { problem = e.payload; hint(); });
-  await T.webview.getCurrentWebview().onDragDropEvent(({ payload: e }) => {
+  if (phone) { await T.event.listen('shared', look); look(); }
+  else await T.webview.getCurrentWebview().onDragDropEvent(({ payload: e }) => {
     // Named physical pixels, but on a Mac these are already the same units the page uses.
     const s = mac ? 1 : devicePixelRatio;
     drag(e.type, (e.position?.x ?? 0) / s, (e.position?.y ?? 0) / s, e.paths);
@@ -361,4 +390,4 @@ addEventListener('keydown', e => {
 });
 addEventListener('contextmenu', e => { if (!e.target.closest('input')) e.preventDefault(); });
 // The engine may still be starting; then the first news arrives by itself.
-call('view').then(update).catch(() => { $('hint').textContent = `Starting. If ${mac ? 'your Mac' : 'Windows'} asks about your network, allow it so nearby devices show up.`; });
+call('view').then(update).catch(() => { $('hint').textContent = phone ? 'Starting' : `Starting. If ${mac ? 'your Mac' : 'Windows'} asks about your network, allow it so nearby devices show up.`; });

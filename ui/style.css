@@ -96,4 +96,7 @@ header{position:relative;z-index:3;flex:none;height:44px;display:flex;justify-co
 #say{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 
 @media (max-width:480px){#people{gap:24px 4px;padding:12px 10px}.cover h1{font-size:26px}.pair{width:100%}.pair .pill{flex:1;min-width:0}}
+/* Fingers need more room than a pointer, and leave no hover behind. */
+@media (pointer:coarse){*{-webkit-tap-highlight-color:transparent}.act,.plain{min-height:44px}.more{height:44px;border-radius:22px}header{height:56px}
+  .who:hover .disc{transform:none}.who:active .disc{transform:scale(.97)}.act:hover,.plain:hover,.more:hover{background:none}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

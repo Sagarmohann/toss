@@ -14,18 +14,25 @@ name = "toss-app"
 path = "src/main.rs"
 
 [dependencies]
-keepawake = "0.6.1"
-rfd = "0.18"
 tauri = { version = "2.13.1", features = [] }
-tauri-plugin-clipboard-manager = "2.5.0"
-tauri-plugin-notification = "2.8.1"
-tauri-plugin-opener = "2.7.3"
-tauri-plugin-single-instance = "2.5.5"
-tokio = { version = "1.55.0", features = ["time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time"] }
 toss-core = { version = "0.1.0", path = "../core" }
 
 [build-dependencies]
 tauri-build = { version = "2.8.1", features = [] }
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keepawake = "0.6.1"
+rfd = "0.18"
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-single-instance = "2.5.5"
+
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "2.13.1", features = ["tray-icon"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"

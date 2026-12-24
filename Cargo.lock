@@ -5817,8 +5817,11 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 name = "toss-app"
 version = "0.1.0"
 dependencies = [
+ "jni 0.21.1",
  "keepawake",
  "rfd",
+ "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",

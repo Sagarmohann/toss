@@ -23,7 +23,8 @@ use std::{
 use agents::{Ask, AskView, By, Ended, RuleView};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{Bytes, BytesMut};
-use files::{Layout, Staging};
+pub use files::{Documents, Entry, Item};
+use files::{Layout, Source, Staging};
 use iroh::{
     Endpoint, EndpointId, RelayMode, TransportAddr,
     address_lookup::{self, AddressLookup, EndpointData},
@@ -233,6 +234,11 @@ struct Inner {
     downloads: PathBuf,
     nearby: String,
     asks: bool,
+    documents: Option<Arc<dyn Documents>>,
+    /// Counts how often a phone said that its network changed.
+    moves: AtomicU64,
+    /// Fires when the search for nearby devices has to start over.
+    elsewhere: watch::Sender<()>,
     session: u64,
     /// Lets the window's own thread start work here.
     runtime: tokio::runtime::Handle,
@@ -317,13 +323,15 @@ struct Pieces {
 /// Measured with 1 GB between a Mac and a Windows laptop on one Wi-Fi: 73 against 4 MB/s for the first. On an
 /// imitated line with 30 ms and one lost packet in a thousand, the second is several times faster.
 fn transport(near: bool) -> Result<QuicTransportConfig> {
-    // Roomy windows keep a fast line full even when the other side is on another continent.
+    // Roomy windows keep a fast line full even when the other side is on another continent. A phone has less
+    // memory to spare, and no line that needs more.
+    const ROOM: u32 = if cfg!(target_os = "android") { 32 << 20 } else { 96 << 20 };
     let config = QuicTransportConfig::builder()
         .max_concurrent_uni_streams(VarInt::from_u32(LANES as u32 * 4))
         .max_concurrent_bidi_streams(VarInt::from_u32(4))
         .stream_receive_window(VarInt::from_u32(16 << 20))
-        .receive_window(VarInt::from_u32(96 << 20))
-        .send_window(96 << 20)
+        .receive_window(VarInt::from_u32(ROOM))
+        .send_window(ROOM as u64)
         .keep_alive_interval(Duration::from_secs(4))
         .max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
     Ok(if near {
@@ -419,6 +427,11 @@ impl State {
 
 impl Toss {
     pub async fn start(options: Options) -> Result<Self> {
+        Self::start_with(options, None).await
+    }
+
+    /// On a phone, files are reached through the system instead of by path.
+    pub async fn start_with(options: Options, documents: Option<Arc<dyn Documents>>) -> Result<Self> {
         std::fs::create_dir_all(&options.home)?;
         let key = store::key(&options.home)?;
         let lock = store::lock(&options.home)?;
@@ -447,6 +460,9 @@ impl Toss {
             downloads: options.downloads,
             nearby: options.nearby,
             asks: options.asks,
+            documents,
+            moves: AtomicU64::new(0),
+            elsewhere: watch::Sender::new(()),
             session: rand::random(),
             runtime: tokio::runtime::Handle::current(),
             state: Mutex::new(State { saved, next: 1, ..State::default() }),
@@ -625,6 +641,31 @@ impl Toss {
     }
 
     pub fn send(&self, to: &str, paths: Vec<PathBuf>) -> Result<u64> {
+        self.send_items(to, paths.into_iter().map(Item::Path).collect())
+    }
+
+    /// Documents that still wait to be sent. A phone can let go of the others.
+    pub fn waiting_documents(&self) -> Vec<String> {
+        let s = self.lock();
+        let uris = s.saved.queue.iter().flat_map(|q| &q.paths).filter_map(|i| if let Item::Document { uri, .. } = i { Some(uri.clone()) } else { None });
+        uris.collect()
+    }
+
+    /// Only a phone's own system can tell that the network changed. It says so several times in a row, and what
+    /// counts is where the phone is once that is over.
+    pub fn network_changed(&self) {
+        let me = self.clone();
+        let turn = self.0.moves.fetch_add(1, Relaxed) + 1;
+        self.0.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if me.0.moves.load(Relaxed) == turn {
+                me.0.endpoint.network_change().await;
+                me.0.elsewhere.send_replace(());
+            }
+        });
+    }
+
+    pub fn send_items(&self, to: &str, paths: Vec<Item>) -> Result<u64> {
         let to: EndpointId = to.parse().context("unknown person")?;
         if paths.is_empty() {
             bail!("choose something to send");
@@ -638,7 +679,7 @@ impl Toss {
         Ok(id)
     }
 
-    fn queue(&self, s: &mut State, id: u64, to: EndpointId, paths: Vec<PathBuf>, by: Option<By>) {
+    fn queue(&self, s: &mut State, id: u64, to: EndpointId, paths: Vec<Item>, by: Option<By>) {
         s.jobs.retain(|j| j.peer != to || !finished(j.view.stage));
         let mut job = new_job(id, to, s.name_of(&to), true, title_of(&paths), Stage::Waiting);
         job.view.by = by.as_ref().map(|b| b.agent.clone());
@@ -1114,6 +1155,7 @@ impl Toss {
     async fn nearby_loop(self) {
         let mut hidden = self.lock().saved.hidden;
         let mut changes = self.changes();
+        let mut elsewhere = self.0.elsewhere.subscribe();
         let service = Nearby::default();
         if let Ok(lookup) = self.0.endpoint.address_lookup() {
             lookup.add(service.clone());
@@ -1149,6 +1191,12 @@ impl Toss {
                         None => break,
                     },
                     _ = self.0.endpoint.closed() => return,
+                    // The search joined the old network and would stay deaf on the new one.
+                    _ = elsewhere.changed() => {
+                        self.lock().nearby.clear();
+                        service.set(None);
+                        break;
+                    }
                     _ = changes.changed() => {
                         let now = self.lock().saved.hidden;
                         if now != hidden {
@@ -1309,8 +1357,9 @@ impl Toss {
         self.with_job(q.job, |j| j.view.stage = Stage::Reading);
         let by = q.by.clone();
         let (rules, own) = (self.lock().rules_for(&q.to), self.0.home.clone());
+        let documents = self.0.documents.clone();
         let scanned = tokio::task::spawn_blocking(move || {
-            let scan = files::scan(&paths)?;
+            let scan = files::scan(&paths, documents.as_deref())?;
             if let Some(by) = &by {
                 agents::still_fine(&paths, &scan.manifest, by, &rules, &own)?;
             }
@@ -1361,7 +1410,7 @@ impl Toss {
         let todo: Vec<u32> = (0..wire::pieces(layout.total)).filter(|i| !has(&have, *i)).collect();
         #[cfg(windows)]
         let _clock = FineClock::new();
-        let work = Arc::new(Outgoing { conn: conn.clone(), key, manifest, sources, layout, todo, next: AtomicU64::new(0) });
+        let work = Arc::new(Outgoing { conn: conn.clone(), key, manifest, sources, documents: self.0.documents.clone(), layout, todo, next: AtomicU64::new(0) });
         let mut lanes = tokio::task::JoinSet::new();
         for _ in 0..LANES {
             lanes.spawn(work.clone().lane());
@@ -1498,9 +1547,15 @@ impl Toss {
             }
             None => {
                 let (d, w, m) = (downloads.clone(), who.clone(), manifest.clone());
+                let documents = self.0.documents.clone();
                 let made = tokio::task::spawn_blocking(move || {
                     std::fs::create_dir_all(&d)?;
-                    Staging::create(&d, &w, &key, &m, !agreed, free)
+                    let made = Staging::create(&d, &w, &key, &m, !agreed, free)?;
+                    // Android deletes files after a week if nobody told it about them, and a pause may last two.
+                    if let Some(system) = documents {
+                        system.publish(&[made.0.dir().to_path_buf()]);
+                    }
+                    anyhow::Ok(made)
                 });
                 match made.await? {
                     Ok((staging, have, gone)) => {
@@ -1613,10 +1668,14 @@ impl Toss {
                 let _ = t.await;
             }
             arriving.clone().remember().await?;
-            let (a, d) = (arriving.clone(), self.0.downloads.clone());
+            let (a, d, documents) = (arriving.clone(), self.0.downloads.clone(), self.0.documents.clone());
             let saved = tokio::task::spawn_blocking(move || {
                 a.open.lock().unwrap().clear();
-                a.staging.finish(&d)
+                let saved = a.staging.finish(&d)?;
+                if let Some(system) = documents {
+                    system.publish(&saved.0);
+                }
+                anyhow::Ok(saved)
             })
             .await??;
             {
@@ -1920,7 +1979,8 @@ struct Outgoing {
     conn: Connection,
     key: Key,
     manifest: Manifest,
-    sources: Vec<PathBuf>,
+    sources: Vec<Source>,
+    documents: Option<Arc<dyn Documents>>,
     layout: Layout,
     todo: Vec<u32>,
     next: AtomicU64,
@@ -1953,19 +2013,19 @@ impl Outgoing {
                     let me = self.clone();
                     let want = (end - at).min(BLOCK as u64) as usize;
                     let (f, block) = tokio::task::spawn_blocking(move || {
+                        let (source, meta) = (&me.sources[span.file], &me.manifest.files[span.file]);
                         let f = match file {
                             Some(f) => f,
-                            None => files::open_source(&me.sources[span.file], &me.manifest.files[span.file])?,
+                            None => files::open_source(source, meta, me.documents.as_deref())?,
                         };
-                        let meta = &me.manifest.files[span.file];
                         let mut block = vec![0; want];
                         if let Err(e) = files::read_at(&f, &mut block, at) {
-                            files::unchanged(&f, meta)?;
+                            files::unchanged(&f, meta, source)?;
                             return Err(files::unreadable(e, &meta.path));
                         }
                         // Looked at again before the last bytes go out, so a piece is never half old and half new.
                         if at + want as u64 == end {
-                            files::unchanged(&f, meta)?;
+                            files::unchanged(&f, meta, source)?;
                         }
                         anyhow::Ok((f, block))
                     })
@@ -2052,9 +2112,10 @@ fn finished(stage: Stage) -> bool {
     matches!(stage, Stage::Done | Stage::Declined | Stage::Failed)
 }
 
-fn title_of(paths: &[PathBuf]) -> String {
-    match paths {
-        [one] => one.file_name().map_or_else(|| "Files".into(), |n| n.to_string_lossy().into_owned()),
+fn title_of(items: &[Item]) -> String {
+    match items {
+        [Item::Path(one)] => one.file_name().map_or_else(|| "Files".into(), |n| n.to_string_lossy().into_owned()),
+        [Item::Document { name, .. }] => name.clone(),
         many => format!("{} items", many.len()),
     }
 }
