@@ -16,7 +16,7 @@ const touch = matchMedia('(pointer:coarse)').matches;
 // Windows draws its own title bar, so ours makes room.
 document.documentElement.classList.toggle('framed', !!T && !mac && !phone);
 
-let view = { name: '', code: '', hidden: false, people: [], jobs: [], offers: [], joined: [], asks: [], agents: null, rules: [] };
+let view = { name: '', code: '', hidden: false, people: [], jobs: [], offers: [], joined: [], asks: [], agents: null, rules: [], blocked: [] };
 let problem = '';
 // What another app shared into Toss on a phone. The next tap on someone sends it.
 let handed = null;
@@ -350,7 +350,7 @@ function settings() {
     gone.onclick = async () => { await call('forget_rule', { index }); setTimeout(settings, 200); };
     return el('div', { className: 'row' }, el('span', { textContent: `Agents may send ${r.from} to ${r.to}` }), gone);
   }));
-  $('known').replaceChildren(...view.people.filter(p => p.contact).map(p => {
+  const known = view.people.filter(p => p.contact).map(p => {
     const always = el('input', { type: 'checkbox', className: 'switch', checked: p.trusted });
     always.setAttribute('aria-label', `Always accept from ${p.name}`);
     always.onchange = () => call('trust', { person: p.id, trusted: always.checked });
@@ -362,7 +362,17 @@ function settings() {
       gone.closest('.row').remove();
     };
     return el('div', { className: 'row' }, el('span', { textContent: p.name }), el('span', { className: 'tools' }, gone, 'Always accept', always));
-  }));
+  });
+  // Someone nearby who isn't in the list can be kept away, and let back in.
+  const other = (name, state, word, name2, args) => {
+    const act = el('button', { className: 'act', textContent: word });
+    act.setAttribute('aria-label', `${word} ${name}`);
+    act.onclick = async () => { await call(name2, args); setTimeout(settings, 200); };
+    return el('div', { className: 'row' }, el('span', { textContent: name }), el('span', { className: 'tools' }, state, act));
+  };
+  const near = view.people.filter(p => !p.contact).map(p => other(p.name, 'Nearby', 'Block', 'block', { person: p.id }));
+  const gone = view.blocked.map(b => other(b.name, 'Blocked', 'Unblock', 'unblock', { code: b.code }));
+  $('known').replaceChildren(...known, ...near, ...gone);
 }
 
 // ---- Start ----

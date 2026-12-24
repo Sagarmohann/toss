@@ -1,6 +1,6 @@
 [package]
 name = "toss-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 tauri = { version = "2.13.1", features = [] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time"] }
-toss-core = { version = "0.1.0", path = "../core" }
+toss-core = { version = "0.2.0", path = "../core" }
 
 [build-dependencies]
 tauri-build = { version = "2.8.1", features = [] }

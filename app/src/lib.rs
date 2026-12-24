@@ -56,6 +56,16 @@ fn remove(toss: State<Toss>, person: String) {
 }
 
 #[tauri::command]
+fn block(toss: State<Toss>, person: String) {
+    toss.block(&person)
+}
+
+#[tauri::command]
+fn unblock(toss: State<Toss>, code: String) {
+    toss.unblock(&code)
+}
+
+#[tauri::command]
 fn trust(toss: State<Toss>, person: String, trusted: bool) {
     toss.set_trusted(&person, trusted)
 }
@@ -112,7 +122,7 @@ async fn trouble(app: AppHandle, e: String) {
 pub fn run() {
     let built = system::builder()
         .invoke_handler(tauri::generate_handler![
-            view, send, answer, cancel, add, confirm, keep, remove, trust, rename, hide, answer_agent, let_agents, forget_rule,
+            view, send, answer, cancel, add, confirm, keep, remove, block, unblock, trust, rename, hide, answer_agent, let_agents, forget_rule,
             system::choose, system::copy_invite, system::show, system::look,
             #[cfg(desktop)]
             system::copy_agent_setup,

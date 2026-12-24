@@ -34,6 +34,13 @@ pub struct Contact {
     pub unconfirmed: bool,
 }
 
+/// A device this one stays away from. Kept by its code, which its owner can read in the settings there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Blocked {
+    pub code: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Invite {
     pub token: Key,
@@ -72,6 +79,8 @@ pub struct Saved {
     pub arrived: Vec<Key>,
     #[serde(default)]
     pub agents: Agents,
+    #[serde(default)]
+    pub blocked: Vec<Blocked>,
 }
 
 pub fn now() -> u64 {

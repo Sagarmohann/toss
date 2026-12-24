@@ -34,7 +34,7 @@ use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::{StreamExt, boxed::BoxStream};
 use noq_proto::congestion;
 use serde::Serialize;
-use store::{Contact, Invite, Queued, Saved, clean_name};
+use store::{Blocked, Contact, Invite, Queued, Saved, clean_name};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use wire::{ALPN, Answer, Hello, Key, LARGE, Manifest, Note, PieceHead, Request, SMALL};
 
@@ -159,6 +159,7 @@ pub struct View {
     pub asks: Vec<AskView>,
     pub agents: Option<bool>,
     pub rules: Vec<RuleView>,
+    pub blocked: Vec<Blocked>,
 }
 
 struct Peer {
@@ -399,6 +400,10 @@ impl State {
         self.saved.contacts.iter().any(|c| c.id == *id && !c.unconfirmed)
     }
 
+    fn blocks(&self, id: &EndpointId) -> bool {
+        !self.saved.blocked.is_empty() && self.saved.blocked.iter().any(|b| b.code == store::code(id))
+    }
+
     fn is_near(&self, id: &EndpointId) -> bool {
         self.nearby.contains(id) || self.close_by.contains(id)
     }
@@ -637,6 +642,7 @@ impl Toss {
             asks: s.asks.iter().map(|a| a.view.clone()).collect(),
             agents: s.saved.agents.allowed,
             rules: s.saved.agents.rules.iter().map(|r| RuleView { from: r.from.clone(), to: s.name_of(&r.to) }).collect(),
+            blocked: s.saved.blocked.clone(),
         }
     }
 
@@ -753,6 +759,29 @@ impl Toss {
         self.touch();
         self.dial(id);
         Ok(name)
+    }
+
+    /// Neither calls this device nor answers it, and doesn't show it. Works from either side.
+    pub fn block(&self, person: &str) {
+        let Ok(id) = person.parse::<EndpointId>() else { return };
+        let mut s = self.lock();
+        if !s.blocks(&id) {
+            let blocked = Blocked { code: store::code(&id), name: s.name_of(&id) };
+            s.saved.blocked.push(blocked);
+        }
+        s.nearby.remove(&id);
+        drop(s);
+        self.remove(person);
+    }
+
+    pub fn unblock(&self, code: &str) {
+        let mut s = self.lock();
+        s.saved.blocked.retain(|b| b.code != code);
+        self.save(&s);
+        drop(s);
+        // Finds everyone nearby again, this one included.
+        self.0.elsewhere.send_replace(());
+        self.touch();
     }
 
     pub fn remove(&self, person: &str) {
@@ -920,6 +949,9 @@ impl Toss {
     fn admit(&self, conn: &Connection, hello: &Hello) -> Result<bool> {
         let id = conn.remote_id();
         let mut s = self.lock();
+        if s.blocks(&id) {
+            bail!("blocked");
+        }
         let invited = hello.token.and_then(|t| {
             let i = s.saved.invites.iter().position(|i| i.token == t && i.until > store::now())?;
             Some(s.saved.invites.remove(i))
@@ -981,7 +1013,7 @@ impl Toss {
         let mut s = self.lock();
         let contact = s.saved.contacts.iter().find(|c| c.id == id);
         let (friend, token) = (contact.is_some(), contact.and_then(|c| c.token));
-        if s.saved.hidden && !friend {
+        if s.saved.hidden && !friend || s.blocks(&id) {
             return;
         }
         if id == self.0.endpoint.id() || s.peers.contains_key(&id) || !s.dialing.insert(id) {
@@ -1178,6 +1210,9 @@ impl Toss {
                         Some(DiscoveryEvent::Discovered { endpoint_info, .. }) => {
                             let id = endpoint_info.endpoint_id;
                             let mut s = self.lock();
+                            if s.blocks(&id) {
+                                continue;
+                            }
                             if s.nearby.len() < 256 {
                                 s.nearby.insert(id);
                             }

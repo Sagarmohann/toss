@@ -709,3 +709,25 @@ fn a_queue_from_before_phones_still_loads() {
     let new = vec![Item::Document { uri: "content://x".into(), name: "IMG".into() }];
     assert_eq!(serde_json::from_str::<Vec<Item>>(&serde_json::to_string(&new).unwrap()).unwrap(), new);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_device_is_neither_called_nor_answered() {
+    let lab = Lab::new("block");
+    let (a, b) = lab.pair().await;
+    a.block(&b.id());
+    let v = until(&a, |v| v.people.is_empty()).await;
+    assert_eq!((v.blocked[0].name.as_str(), v.blocked[0].code.as_str()), ("b", b.view().code.as_str()));
+    until(&b, |v| v.people.iter().all(|p| !p.online)).await;
+    // The other side still has them in its list, and keeps trying.
+    b.send(&a.id(), vec![lab.file("x", 1)]).unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(a.view().people.is_empty() && a.view().offers.is_empty());
+    assert!(b.view().people.iter().all(|p| !p.online));
+    a.close().await;
+    drop(a);
+    let a = lab.device("a").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(a.view().people.is_empty(), "forgotten after a restart");
+    a.unblock(&b.view().code);
+    until(&a, |v| v.people.iter().any(|p| p.nearby && !p.contact)).await;
+}

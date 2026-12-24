@@ -6,3 +6,4 @@ AGENTS.md
 /dist
 /target
 /app/gen/schemas
+/app/binaries

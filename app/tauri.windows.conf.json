@@ -17,6 +17,9 @@
         "installerIcon": "icons/icon.ico",
         "installerHooks": "windows/hooks.nsh"
       }
-    }
+    },
+    "externalBin": [
+      "binaries/toss"
+    ]
   }
 }
