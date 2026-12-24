@@ -4,9 +4,9 @@ Send files and folders of any size straight to someone else's Mac, Windows PC or
 
 | | Download | Needs |
 |---|---|---|
-| **Mac** | [Toss.dmg](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss.dmg) | macOS 12 or later, Apple silicon or Intel |
-| **Windows** (beta) | [Toss-Setup.exe](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss-Setup.exe) | Windows 10 or 11, 64-bit |
-| **Android** (beta) | [Toss.apk](https://github.com/sagarmohansingh02-cloud/toss/releases/latest/download/Toss.apk) | Android 11 or later, 64-bit |
+| **Mac** | [Toss.dmg](https://github.com/Sagarmohann/toss/releases/latest/download/Toss.dmg) | macOS 12 or later, Apple silicon or Intel |
+| **Windows** (beta) | [Toss-Setup.exe](https://github.com/Sagarmohann/toss/releases/latest/download/Toss-Setup.exe) | Windows 10 or 11, 64-bit |
+| **Android** (beta) | [Toss.apk](https://github.com/Sagarmohann/toss/releases/latest/download/Toss.apk) | Android 11 or later, 64-bit |
 
 <p align="center">
   <img src="docs/images/sending.png" width="400" alt="Toss in white, sending a project to Aman, whose circle fills up as it goes.">
