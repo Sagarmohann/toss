@@ -92,4 +92,4 @@ A transfer is cut into 4 MB pieces that travel side by side. They wait in a hidd
 
 ## License
 
-[MIT](LICENSE) © Sagarmohan Singh
+[MIT](LICENSE) © Sagarmohan
