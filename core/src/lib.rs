@@ -151,6 +151,8 @@ struct Peer {
     name: String,
     platform: String,
     conn: Connection,
+    /// It is known whether they are near, so sending can begin.
+    settled: bool,
 }
 
 struct Job {
@@ -163,6 +165,8 @@ struct Job {
     running: bool,
     /// Where a paused transfer keeps what already arrived.
     kept: Option<PathBuf>,
+    /// When it last moved something.
+    active: Option<Instant>,
 }
 
 struct Offer {
@@ -177,6 +181,8 @@ struct State {
     /// Every open connection, with the other side's session.
     open: Vec<(EndpointId, u64, Connection)>,
     nearby: HashSet<EndpointId>,
+    /// Devices whose connection turned out to stay on the local network, whether they announced themselves or not.
+    close_by: HashSet<EndpointId>,
     dialing: HashSet<EndpointId>,
     jobs: Vec<Job>,
     offers: Vec<Offer>,
@@ -305,6 +311,43 @@ fn transport(near: bool) -> Result<QuicTransportConfig> {
     .build())
 }
 
+/// Windows wakes programs only every 16 ms unless asked for better, and even then not while their window is
+/// hidden. Sending at an even pace over a long line needs about 2 ms.
+#[cfg(windows)]
+struct FineClock;
+
+#[cfg(windows)]
+impl FineClock {
+    fn new() -> Self {
+        use windows_sys::Win32::{
+            Media::timeBeginPeriod,
+            System::Threading::{
+                GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+            },
+        };
+        let keep = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        // SAFETY: `keep` lives through the call and its size is given. Older versions of Windows only return an error.
+        unsafe {
+            timeBeginPeriod(1);
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const keep).cast(), size_of_val(&keep) as u32);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FineClock {
+    fn drop(&mut self) {
+        // SAFETY: matches the call in `new`.
+        unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
+    }
+}
+
 fn has(bits: &[u8], i: u32) -> bool {
     bits.get(i as usize / 8).is_some_and(|b| b >> (i % 8) & 1 == 1)
 }
@@ -323,6 +366,10 @@ impl State {
     /// In the list, and confirmed.
     fn knows(&self, id: &EndpointId) -> bool {
         self.saved.contacts.iter().any(|c| c.id == *id && !c.unconfirmed)
+    }
+
+    fn is_near(&self, id: &EndpointId) -> bool {
+        self.nearby.contains(id) || self.close_by.contains(id)
     }
 
     fn name_of(&self, id: &EndpointId) -> String {
@@ -424,6 +471,17 @@ impl Toss {
         self.0.changed.subscribe()
     }
 
+    /// Whether the computer should stay awake: something moves, or broke off lately and goes on by itself.
+    pub fn is_busy(&self) -> bool {
+        self.lock().jobs.iter().any(|j| match j.view.stage {
+            Stage::Moving => true,
+            Stage::Reading | Stage::Asking | Stage::Waiting => {
+                j.active.is_some_and(|t| t.elapsed() < Duration::from_secs(1800))
+            }
+            _ => false,
+        })
+    }
+
     pub fn id(&self) -> String {
         self.0.endpoint.id().to_string()
     }
@@ -467,7 +525,7 @@ impl Toss {
                 id: c.id.to_string(),
                 name: c.name.clone(),
                 platform: c.platform.clone(),
-                nearby: peer.is_some_and(|p| s.nearby.contains(&c.id) || nearby(&p.conn)),
+                nearby: peer.is_some_and(|p| s.nearby.contains(&c.id) || self.is_near_now(&p.conn)),
                 online: peer.is_some(),
                 contact: true,
                 trusted: c.trusted,
@@ -728,7 +786,7 @@ impl Toss {
                 drop((permit, knock));
                 match greeted {
                     Ok(Ok((conn, hello, told))) => {
-                        me.connected(conn, hello, told).await;
+                        me.connected(conn, hello, told, near).await;
                     }
                     Ok(Err(e)) => tracing::debug!("turned away: {e:#}"),
                     Err(_) => tracing::debug!("turned away: too slow"),
@@ -739,16 +797,26 @@ impl Toss {
 
     fn is_near(&self, from: &IncomingAddr) -> bool {
         match from {
-            IncomingAddr::Ip(a) => match a.ip().to_canonical() {
-                // At home, IPv6 addresses are public ones that share their first half.
-                std::net::IpAddr::V6(ip) if !is_local(&a.ip()) => self.0.endpoint.addr().addrs.iter().any(|own| {
-                    matches!(own, TransportAddr::Ip(std::net::SocketAddr::V6(own)) if own.ip().segments()[..4] == ip.segments()[..4])
-                }),
-                ip => is_local(&ip),
-            },
-            IncomingAddr::Relay { endpoint_id, .. } => self.lock().nearby.contains(endpoint_id),
+            IncomingAddr::Ip(a) => self.is_near_ip(&a.ip()),
+            IncomingAddr::Relay { endpoint_id, .. } => self.lock().is_near(endpoint_id),
             _ => false,
         }
+    }
+
+    fn is_near_ip(&self, ip: &std::net::IpAddr) -> bool {
+        is_local(ip)
+            || match ip.to_canonical() {
+                // At home, IPv6 addresses are public ones that share their first half.
+                std::net::IpAddr::V6(ip) => self.0.endpoint.addr().addrs.iter().any(|own| {
+                    matches!(own, TransportAddr::Ip(std::net::SocketAddr::V6(own)) if own.ip().segments()[..4] == ip.segments()[..4])
+                }),
+                _ => false,
+            }
+    }
+
+    /// Whether the way in use right now stays on the local network.
+    fn is_near_now(&self, conn: &Connection) -> bool {
+        conn.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Ip(a) if self.is_near_ip(&a.ip())))
     }
 
     async fn greet_back(&self, conn: &Connection) -> Result<(Hello, Option<Key>)> {
@@ -835,7 +903,7 @@ impl Toss {
         if id == self.0.endpoint.id() || s.peers.contains_key(&id) || !s.dialing.insert(id) {
             return;
         }
-        let near = s.nearby.contains(&id);
+        let near = s.is_near(&id);
         let hello = Hello { name: s.saved.name.clone(), platform: platform(), token, session: self.0.session, friend };
         drop(s);
         let me = self.clone();
@@ -859,7 +927,7 @@ impl Toss {
             // Asking again at once only helps when nobody answered.
             let turned_down = matches!(&greeted, Ok(Err(e)) if e.to_string().contains("closed by peer"));
             match greeted {
-                Ok(Ok((conn, hello))) => return me.connected(conn, hello, token).await,
+                Ok(Ok((conn, hello))) => return me.connected(conn, hello, token, near).await,
                 Ok(Err(e)) => tracing::debug!("{} is away: {e:#}", id.fmt_short()),
                 Err(_) => tracing::debug!("{} is away", id.fmt_short()),
             }
@@ -873,7 +941,7 @@ impl Toss {
 
     /// Runs for as long as the connection lives.
     /// `told` is the invite we showed them in our greeting.
-    async fn connected(&self, conn: Connection, hello: Hello, told: Option<Key>) {
+    async fn connected(&self, conn: Connection, hello: Hello, told: Option<Key>, near: bool) {
         let id = conn.remote_id();
         {
             let mut s = self.lock();
@@ -910,10 +978,14 @@ impl Toss {
                 }
             }
             s.open.push((id, hello.session, conn.clone()));
-            s.peers.insert(id, Peer { name: hello.name, platform: hello.platform, conn: conn.clone() });
+            s.peers.insert(id, Peer { name: hello.name, platform: hello.platform, conn: conn.clone(), settled: near });
         }
         self.touch();
-        self.run_queue(id);
+        if near {
+            self.run_queue(id);
+        } else {
+            self.0.runtime.spawn(self.clone().check_distance(conn.clone()));
+        }
         let me = self.clone();
         let pieces = conn.clone();
         tokio::spawn(async move {
@@ -943,6 +1015,36 @@ impl Toss {
         }
         self.touch();
         self.after_leaving(id).await;
+    }
+
+    /// A connection is set up before it is known which way it will go. If it turns out to stay at home, it starts
+    /// over with the setting for that, which is many times faster there.
+    async fn check_distance(self, conn: Connection) {
+        let id = conn.remote_id();
+        let mine = |s: &State| s.peers.get(&id).is_some_and(|p| p.conn.stable_id() == conn.stable_id());
+        for _ in 0..15 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.is_near_now(&conn) {
+                let mut s = self.lock();
+                s.close_by.insert(id);
+                if mine(&s) {
+                    s.hang_up(|who| *who == id);
+                    drop(s);
+                    self.dial(id);
+                }
+                return;
+            }
+        }
+        {
+            let mut s = self.lock();
+            s.close_by.remove(&id);
+            if mine(&s)
+                && let Some(p) = s.peers.get_mut(&id)
+            {
+                p.settled = true;
+            }
+        }
+        self.run_queue(id);
     }
 
     /// Someone who is not in the list has no place in the window once they are gone, so what was meant for
@@ -1054,6 +1156,7 @@ impl Toss {
                     let old = j.view.rate as f64;
                     j.view.rate = if old == 0.0 { now } else { old * 0.8 + now * 0.2 } as u64;
                 }
+                j.active = Some(Instant::now());
                 j.clock = Some((Instant::now(), moved));
             }
             drop(s);
@@ -1084,9 +1187,13 @@ impl Toss {
     /// Starts everything waiting for this person, one after another.
     fn run_queue(&self, to: EndpointId) {
         let mut s = self.lock();
-        let Some(conn) = s.peers.get(&to).map(|p| p.conn.clone()) else {
-            drop(s);
-            return self.dial(to);
+        let conn = match s.peers.get(&to) {
+            Some(p) if p.settled => p.conn.clone(),
+            Some(_) => return,
+            None => {
+                drop(s);
+                return self.dial(to);
+            }
         };
         if s.jobs.iter().any(|j| j.peer == to && j.view.sending && j.running) {
             return;
@@ -1196,6 +1303,8 @@ impl Toss {
         self.with_job(q.job, |j| j.view.stage = Stage::Moving);
 
         let todo: Vec<u32> = (0..wire::pieces(layout.total)).filter(|i| !has(&have, *i)).collect();
+        #[cfg(windows)]
+        let _clock = FineClock::new();
         let work = Arc::new(Outgoing { conn: conn.clone(), key, manifest, sources, layout, todo, next: AtomicU64::new(0) });
         let mut lanes = tokio::task::JoinSet::new();
         for _ in 0..LANES {
@@ -1510,8 +1619,9 @@ impl Toss {
                     // Stays in sight, so it can be stopped while they are gone.
                     if let Some(j) = s.jobs.iter_mut().find(|j| j.view.id == job) {
                         let arrived = j.moved.load(Relaxed);
-                        let (who, title) = (j.view.who.clone(), j.view.title.clone());
+                        let (who, title, active) = (j.view.who.clone(), j.view.title.clone(), j.active);
                         *j = paused_job(job, peer, who, title, total, arrived, j.kept.take().unwrap_or_default());
+                        j.active = active;
                         if !contact {
                             j.view.stage = Stage::Failed;
                             j.view.error = Some("The connection was lost. It carries on if they send it again.".into());
@@ -1850,6 +1960,7 @@ fn new_job(id: u64, peer: EndpointId, who: String, sending: bool, title: String,
         stop: None,
         running: false,
         kept: None,
+        active: None,
     }
 }
 
@@ -1931,10 +2042,6 @@ fn size_text(bytes: u64) -> String {
 
 fn platform() -> String {
     std::env::consts::OS.into()
-}
-
-fn nearby(conn: &Connection) -> bool {
-    conn.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Ip(a) if is_local(&a.ip())))
 }
 
 fn relayed(conn: &Connection) -> bool {

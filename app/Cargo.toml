@@ -26,3 +26,6 @@ toss-core = { version = "0.1.0", path = "../core" }
 
 [build-dependencies]
 tauri-build = { version = "2.8.1", features = [] }
+
+[target.'cfg(windows)'.dependencies]
+tauri = { version = "2.13.1", features = ["tray-icon"] }

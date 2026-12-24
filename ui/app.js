@@ -10,7 +10,10 @@ const el = (tag, props = {}, ...kids) => {
   return e;
 };
 const mac = /Mac/.test(navigator.userAgent) && !/iPhone|iPad/.test(navigator.userAgent);
+const windows = /Windows/.test(navigator.userAgent);
 const touch = matchMedia('(pointer:coarse)').matches;
+// Windows draws its own title bar, so ours makes room.
+document.documentElement.classList.toggle('framed', !!T && !mac);
 
 let view = { name: '', code: '', hidden: false, people: [], jobs: [], offers: [], joined: [] };
 let problem = '';
@@ -28,7 +31,7 @@ function words(p, j) {
     case 'waiting': return j.sending ? 'Sends when online' : `Paused\n${size(j.moved)} of ${size(j.size)}`;
     case 'asking': return 'Not accepted yet';
     case 'moving': return j.moved >= j.size ? 'Finishing' : `${size(j.moved)} of ${size(j.size)}\n${j.rate ? time((j.size - j.moved) / j.rate) : 'Starting'}`;
-    case 'done': return !j.sending ? 'Received' : j.skipped ? `Delivered, without ${j.skipped} ${j.skipped > 1 ? 'links' : 'link'}` : 'Delivered';
+    case 'done': return !j.sending ? (j.skipped ? `Received, without ${j.skipped} blocked by Windows Security` : 'Received') : j.skipped ? `Delivered, without ${j.skipped} ${j.skipped > 1 ? 'links' : 'link'}` : 'Delivered';
     case 'declined': return 'Declined';
     default: return j.sending ? 'Not sent' : 'Not received';
   }
@@ -58,7 +61,15 @@ function card(p) {
   who.onclick = () => choose(p.id);
   act.onclick = () => {
     const j = jobOf(p.id);
-    if (!j) return;
+    if (!j) { choose(p.id, true); return; }
+    // One slip must not throw away hours of work.
+    if (active(j) && j.moved > 1e9 && act.textContent !== 'Stop?') {
+      set(act, 'Stop?');
+      c.sure = setTimeout(() => { c.sure = null; draw(); }, 3000);
+      return;
+    }
+    clearTimeout(c.sure);
+    c.sure = null;
     if (j.stage === 'done' && !j.sending) call('show', { job: j.id }).catch(report).finally(() => call('cancel', { job: j.id }));
     else {
       if (j.stage === 'done') call('keep', { person: p.id });
@@ -91,8 +102,10 @@ function draw() {
     c.li.classList.toggle('count', moving);
     c.li.classList.toggle('asking', j?.stage === 'asking' || j?.stage === 'reading');
     c.li.style.setProperty('--full', !j ? '0%' : moving ? `${j.size ? j.moved / j.size * 100 : 0}%` : j.stage === 'done' ? '100%' : '0%');
-    c.act.hidden = !j || (j.stage === 'done' && j.sending && p.contact) || j.stage === 'declined';
-    set(c.act, !j ? '' : active(j) ? 'Stop' : keepable(p, j) ? 'Keep in my list' : j.stage === 'done' ? (mac ? 'Show in Finder' : 'Show files') : 'OK');
+    // On a Mac one picker takes files and folders alike. Elsewhere a click on the person is for files.
+    const folders = !j && !mac && !touch && !p.refused;
+    c.act.hidden = !folders && (!j || (j.stage === 'done' && j.sending && p.contact) || j.stage === 'declined');
+    if (!c.sure) set(c.act, !j ? 'Send a folder' : active(j) ? 'Stop' : keepable(p, j) ? 'Keep in my list' : j.stage === 'done' ? (mac ? 'Show in Finder' : 'Show files') : 'OK');
     if (j) speak(p, j);
     if (j && (j.stage === 'declined' || (j.stage === 'done' && j.sending))) fade(j.id, keepable(p, j) ? 30 : 6);
     wanted.push(c.li);
@@ -132,13 +145,16 @@ function hint() {
   const text = problem || (failed ? `${failed.who}: ${failed.error}` : '')
     || (refused ? `Ask ${refused.name} for a new link, then press Add and paste it.` : '')
     || (slow ? `Can't reach ${slow.name} directly, so this will be very slow. Another Wi-Fi or a phone hotspot often fixes it.` : '')
-    || (!view.people.length ? 'Open Toss on a Mac near you and it shows up here. For anyone further away, press Add.' : '')
-    || (!view.people.some(p => p.nearby) && lonely ? 'Nobody nearby. If someone should be, check that Local Network is on for Toss in System Settings, Privacy & Security.' : '')
-    || (touch ? 'Tap someone to send them files.' : 'Drop files on someone, or click them.');
+    || (!view.people.length ? 'Open Toss on a computer near you and it shows up here. For anyone further away, press Add.' : '')
+    || (!view.people.some(p => p.nearby) && lonely ? nobody : '')
+    || (touch ? 'Tap someone to send them files.' : 'Drop files or folders on someone, or click them.');
   set(h, text);
 }
 
 // Nobody nearby after a while can mean that macOS was told to keep Toss off the local network.
+const nobody = windows
+  ? 'Nobody nearby. If someone should be, run the Toss installer again and choose Yes when Windows asks.'
+  : 'Nobody nearby. If someone should be, check that Local Network is on for Toss in System Settings, Privacy & Security.';
 let lonely = false;
 setTimeout(() => { lonely = true; hint(); }, 20000);
 
@@ -152,8 +168,8 @@ function report(e) {
 
 // ---- Sending ----
 
-async function choose(id) {
-  try { await call('choose', { to: id }); } catch (e) { report(e); }
+async function choose(id, folder = false) {
+  try { await call('choose', { to: id, folder }); } catch (e) { report(e); }
 }
 
 function target(x, y) {
@@ -311,6 +327,10 @@ if (T) {
   addEventListener('dragover', at);
   addEventListener('drop', at);
 }
+// The window is not a web page: no reloading, printing or searching.
+addEventListener('keydown', e => {
+  if (e.key === 'F5' || ((e.ctrlKey || e.metaKey) && ['p', 'r', 'f', 'g', 'j'].includes(e.key.toLowerCase()))) e.preventDefault();
+});
 addEventListener('contextmenu', e => { if (!e.target.closest('input')) e.preventDefault(); });
 // The engine may still be starting; then the first news arrives by itself.
-call('view').then(update).catch(() => { $('hint').textContent = 'Starting. If your Mac asks about your local network, allow it so nearby devices show up.'; });
+call('view').then(update).catch(() => { $('hint').textContent = `Starting. If ${mac ? 'your Mac' : 'Windows'} asks about your network, allow it so nearby devices show up.`; });

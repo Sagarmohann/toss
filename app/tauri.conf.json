@@ -3,7 +3,9 @@
   "productName": "Toss",
   "version": "0.1.0",
   "identifier": "io.github.sagarmohansingh02-cloud.toss",
-  "build": { "frontendDist": "../ui" },
+  "build": {
+    "frontendDist": "../ui"
+  },
   "app": {
     "withGlobalTauri": true,
     "windows": [
@@ -24,11 +26,23 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app"],
+    "targets": [
+      "app"
+    ],
     "category": "Utility",
     "copyright": "Sagarmohan Singh",
-    "shortDescription": "Send files straight to someone else's Mac",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns"],
-    "macOS": { "minimumSystemVersion": "12.0", "signingIdentity": "-", "infoPlist": "Info.plist" }
+    "shortDescription": "Send files straight to someone else's computer",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "signingIdentity": "-",
+      "infoPlist": "Info.plist"
+    },
+    "publisher": "Sagarmohan Singh"
   }
 }

@@ -27,14 +27,17 @@ fn send(toss: State<Toss>, to: String, paths: Vec<PathBuf>) -> Reply<u64> {
     toss.send(&to, paths).map_err(text)
 }
 
-/// Opens the system's own picker. On a Mac it takes files and folders alike.
+/// Opens the system's own picker. On a Mac it takes files and folders alike, elsewhere one or the other.
 #[tauri::command]
-async fn choose(window: WebviewWindow, toss: State<'_, Toss>, to: String) -> Reply {
+async fn choose(window: WebviewWindow, toss: State<'_, Toss>, to: String, folder: bool) -> Reply {
     let dialog = rfd::AsyncFileDialog::new().set_parent(&window);
     #[cfg(target_os = "macos")]
-    let picked = dialog.pick_files_or_folders().await;
+    let picked = {
+        let _ = folder;
+        dialog.pick_files_or_folders().await
+    };
     #[cfg(not(target_os = "macos"))]
-    let picked = dialog.pick_files().await;
+    let picked = if folder { dialog.pick_folders().await } else { dialog.pick_files().await };
     let Some(picked) = picked else { return Ok(()) };
     let paths = picked.iter().map(|f| f.path().to_path_buf()).collect();
     toss.send(&to, paths).map(|_| ()).map_err(text)
@@ -121,7 +124,10 @@ fn device_name() -> String {
     let found = if cfg!(target_os = "macos") {
         run("/usr/sbin/scutil", &["--get", "ComputerName"])
     } else if cfg!(windows) {
-        std::env::var("COMPUTERNAME").ok()
+        // Windows makes up names like DESKTOP-7QK2 that tell nobody anything.
+        let computer = std::env::var("COMPUTERNAME").ok();
+        let made_up = computer.as_ref().is_none_or(|c| c.starts_with("DESKTOP-") || c.starts_with("LAPTOP-"));
+        std::env::var("USERNAME").ok().filter(|_| made_up).map(|u| format!("{u}'s PC")).or(computer)
     } else {
         std::fs::read_to_string("/etc/hostname").ok()
     };
@@ -134,6 +140,17 @@ fn front(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+}
+
+/// Keeps the computer awake until the result is dropped. On Windows the request belongs to the thread that made
+/// it, so it gets a thread of its own.
+fn stay_awake() -> std::sync::mpsc::Sender<()> {
+    let (hold, released) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _awake = keepawake::Builder::default().idle(true).reason("Sending files").app_name("Toss").create();
+        let _ = released.recv();
+    });
+    hold
 }
 
 /// Passes news to the window, and to the person when they are looking elsewhere.
@@ -183,16 +200,16 @@ async fn follow(app: AppHandle, toss: Toss) {
             }
         }
 
-        // The computer shouldn't fall asleep halfway through.
-        let moving = view.jobs.iter().any(|j| j.stage == Stage::Moving);
-        if moving && awake.is_none() {
-            awake = keepawake::Builder::default().idle(true).reason("Sending files").app_name("Toss").create().ok();
-        } else if !moving {
-            awake = None;
+        // The computer shouldn't fall asleep halfway through, nor while the line is down for a while.
+        match toss.is_busy() {
+            true if awake.is_none() => awake = Some(stay_awake()),
+            false => awake = None,
+            _ => {}
         }
 
         tokio::time::sleep(Duration::from_millis(80)).await;
-        if changes.changed().await.is_err() {
+        // Looks again now and then even without news, so that staying awake comes to an end.
+        if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(60), changes.changed()).await {
             return;
         }
     }
@@ -202,6 +219,46 @@ fn folder(var: &str, usual: Option<PathBuf>, last: &Path) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).or(usual).unwrap_or_else(|| last.into())
 }
 
+/// Windows has no Dock, so a closed window comes back through an icon next to the clock.
+#[cfg(windows)]
+fn tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::{
+        menu::{Menu, MenuItem},
+        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    };
+    let open = MenuItem::with_id(app, "open", "Open Toss", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Toss", true, None::<&str>)?;
+    let mut tray = TrayIconBuilder::with_id("toss")
+        .tooltip("Toss")
+        .menu(&Menu::with_items(app, &[&open, &quit])?)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, e| match e.id.as_ref() {
+            "open" => front(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, e| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                front(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+/// Said once, or people think the app is gone.
+#[cfg(windows)]
+fn still_here(app: &AppHandle) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let text = "Files can still arrive. To quit, right-click the Toss icon near the clock.";
+        let _ = app.notification().builder().title("Toss is still running").body(text).show();
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
@@ -209,12 +266,14 @@ pub fn run() {
     if std::env::var_os("TOSS_HOME").is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| front(app)));
     }
-    builder
+    let built = builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
-            let data = app.path().app_data_dir()?;
+            #[cfg(windows)]
+            tray(app)?;
+            let data = app.path().app_local_data_dir()?;
             let options = Options {
                 home: folder("TOSS_HOME", Some(data.clone()), &data),
                 downloads: folder("TOSS_DOWNLOADS", app.path().download_dir().ok(), &data),
@@ -241,20 +300,28 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // On a Mac closing the window leaves the app running, so files can still arrive.
+            // Closing the window leaves the app running, so files can still arrive.
             if let WindowEvent::CloseRequested { api, .. } = event
-                && cfg!(target_os = "macos")
+                && cfg!(any(target_os = "macos", windows))
             {
                 api.prevent_close();
                 let _ = window.hide();
+                #[cfg(windows)]
+                still_here(window.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![
             view, send, choose, answer, cancel, copy_invite, add, confirm, keep, remove, trust, rename, hide, show, look
         ])
-        .build(tauri::generate_context!())
-        .expect("Toss couldn't start")
-        .run(|app, event| match event {
+        .build(tauri::generate_context!());
+    let app = match built {
+        Ok(app) => app,
+        Err(e) => {
+            rfd::MessageDialog::new().set_title("Toss couldn't start").set_description(e.to_string()).show();
+            return;
+        }
+    };
+    app.run(|app, event| match event {
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => front(app),
             RunEvent::Exit => {

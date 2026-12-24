@@ -18,6 +18,9 @@ header{position:relative;z-index:3;flex:none;height:44px;display:flex;justify-co
 .more:hover{background:var(--faint)}
 .more svg{width:18px;fill:var(--ink)}
 
+.framed header{position:absolute;top:0;right:0}
+.framed .cover{padding-top:20px}
+
 #home{flex:1;min-height:0;display:flex;flex-direction:column}
 #people{flex:1;min-height:0;overflow:auto;list-style:none;display:flex;flex-wrap:wrap;justify-content:center;align-content:safe center;gap:28px 8px;padding:12px 28px}
 .person{width:128px;text-align:center;position:relative}

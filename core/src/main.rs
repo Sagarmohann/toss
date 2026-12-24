@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(log).with_writer(std::io::stderr).init();
     let dir = |var: &str, usual: Option<PathBuf>| std::env::var_os(var).map(PathBuf::from).or(usual);
     let toss = Toss::start(Options {
-        home: dir("TOSS_HOME", dirs::config_dir().map(|d| d.join("Toss"))).context("no home folder")?,
+        home: dir("TOSS_HOME", dirs::data_local_dir().map(|d| d.join("Toss"))).context("no home folder")?,
         downloads: dir("TOSS_DOWNLOADS", dirs::download_dir().or_else(dirs::home_dir)).context("no Downloads folder")?,
         name: std::env::var("TOSS_NAME").unwrap_or_else(|_| "Toss".into()),
         route: match std::env::var("TOSS_ROUTE").as_deref() {
