@@ -1,12 +1,12 @@
 //! Reading what is sent, and safely storing what arrives.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -89,6 +89,23 @@ fn is_executable(_: &fs::Metadata) -> bool {
     false
 }
 
+/// Room to leave on the disk.
+pub const SPARE: u64 = 200 << 20;
+
+#[derive(Debug)]
+pub struct NoSpace {
+    pub needed: u64,
+    pub free: u64,
+}
+
+impl std::fmt::Display for NoSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("there isn't enough space")
+    }
+}
+
+impl std::error::Error for NoSpace {}
+
 /// A file is no longer what was offered.
 #[derive(Debug)]
 pub struct Changed(pub String);
@@ -132,7 +149,9 @@ pub fn scan(paths: &[PathBuf]) -> Result<Scan> {
                 let place = e.path().unwrap_or(root).display().to_string();
                 anyhow::anyhow!("couldn't read {place}")
             })?;
-            if entry.file_name() == ".DS_Store" {
+            // Notes the system keeps for itself, not something a person means to send.
+            let name = entry.file_name().to_string_lossy();
+            if entry.depth() > 0 && [".DS_Store", "desktop.ini", "Thumbs.db"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
                 continue;
             }
             let inside = entry.path().strip_prefix(root)?;
@@ -172,10 +191,38 @@ pub fn open_source(path: &Path, meta: &FileMeta) -> Result<File> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => bail!(Changed(short(&meta.path))),
-        Err(e) => return Err(e).with_context(|| format!("couldn't open “{}”", short(&meta.path))),
+        Err(e) => return Err(unreadable(e, &meta.path)),
     };
     unchanged(&file, meta)?;
     Ok(file)
+}
+
+/// Says in plain words why a file can't be read.
+pub fn unreadable(e: io::Error, path: &str) -> anyhow::Error {
+    let name = short(path);
+    if is_in_use(&e) {
+        anyhow::anyhow!("“{name}” is open in another program. Close it there, then send again")
+    } else {
+        anyhow::Error::new(e).context(format!("couldn't read “{name}”"))
+    }
+}
+
+/// Windows refuses to touch files that another program holds open.
+fn is_in_use(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+/// Virus scanners on Windows hold every new file for a moment, and a file that is held can't be renamed.
+fn patiently<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let give_up = Instant::now() + Duration::from_secs(30);
+    loop {
+        match f() {
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < give_up => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
 }
 
 pub fn unchanged(file: &File, meta: &FileMeta) -> Result<()> {
@@ -248,10 +295,15 @@ fn safe_name(name: &str) -> Option<String> {
             out.insert(0, '_');
         }
     }
-    while out.len() > 240 {
-        out.pop();
+    if out.len() > 240 {
+        // Keep the ending, or the file no longer opens with the right program.
+        let end = out.rfind('.').filter(|i| *i > 0 && out.len() - i <= 16).map(|i| out.split_off(i)).unwrap_or_default();
+        while out.len() + end.len() > 240 {
+            out.pop();
+        }
+        out.push_str(&end);
     }
-    (!out.is_empty()).then_some(out)
+    Some(if out.is_empty() { "_".into() } else { out })
 }
 
 /// Marks that can make "photo-gpj.exe" look like "photo-exe.jpg".
@@ -341,7 +393,8 @@ const DAY: Duration = Duration::from_secs(86400);
 const KEEP: Duration = Duration::from_secs(14 * 86400);
 
 fn age(path: &Path) -> Option<Duration> {
-    fs::metadata(path).and_then(|m| m.modified()).ok()?.elapsed().ok()
+    // A clock that was set back makes files look newer than now. That is no reason to call them old.
+    Some(fs::metadata(path).and_then(|m| m.modified()).ok()?.elapsed().unwrap_or(Duration::ZERO))
 }
 
 fn has(bits: &[u8], i: u32) -> bool {
@@ -482,12 +535,18 @@ impl Staging {
         key: &Key,
         manifest: &Manifest,
         asked: bool,
+        free: u64,
     ) -> Result<(Self, Vec<u8>, Vec<PathBuf>)> {
         let layout = Layout::new(manifest)?;
         let dir = staging_dir(downloads, peer, key);
         let _ = fs::remove_dir_all(&dir);
         private_folder(&downloads.join(".toss"))?;
         let old = reusable(downloads, peer, manifest, &layout);
+        // Looked at first, because Windows sets the room aside as soon as the files get their size.
+        let needed = (layout.total - old.as_ref().map_or(0, |o| o.gained)).saturating_add(SPARE);
+        if free < needed {
+            bail!(NoSpace { needed, free });
+        }
         fs::create_dir(&dir)?;
         if let Some(old) = &old {
             // From here on its files move away, so its own note is no longer true.
@@ -496,8 +555,13 @@ impl Staging {
         for (i, f) in manifest.files.iter().enumerate() {
             let to = dir.join(i.to_string());
             match old.as_ref().and_then(|o| Some(o.dir.join(o.files[i]?.to_string()))) {
-                Some(from) => fs::rename(from, to)?,
-                None => File::create(to)?.set_len(f.size)?,
+                Some(from) => patiently(|| fs::rename(&from, &to))?,
+                None => {
+                    if let Err(e) = File::create(to).and_then(|new| new.set_len(f.size)) {
+                        let _ = fs::remove_dir_all(&dir);
+                        return Err(e.into());
+                    }
+                }
             }
         }
         let agreed = old.as_ref().filter(|_| !asked).map_or(layout.total, |o| o.agreed);
@@ -511,7 +575,7 @@ impl Staging {
             }
             None => vec![0; (pieces(me.layout.total) as usize).div_ceil(8)],
         };
-        me.save(&have, &BTreeSet::new())?;
+        me.save(&have)?;
         for dir in &gone {
             let _ = fs::remove_dir_all(dir);
         }
@@ -523,30 +587,31 @@ impl Staging {
     }
 
     pub fn open(&self, file: usize) -> io::Result<File> {
-        OpenOptions::new().write(true).open(self.dir.join(file.to_string()))
+        patiently(|| OpenOptions::new().write(true).open(self.dir.join(file.to_string())))
     }
 
-    /// Records finished pieces, after making sure their bytes really are on the disk.
-    pub fn save(&self, have: &[u8], touched: &BTreeSet<usize>) -> Result<()> {
-        for i in touched {
-            self.open(*i)?.sync_data()?;
-        }
+    /// Records finished pieces. Their bytes have to be on the disk already.
+    pub fn save(&self, have: &[u8]) -> Result<()> {
         let saved =
             Saved { peer: self.peer.clone(), manifest: self.manifest.clone(), have: have.to_vec(), agreed: self.agreed };
         write_private(&self.dir.join("state"), &postcard::to_stdvec(&saved)?)
     }
 
     pub fn discard(&self) {
+        // Without its note, whatever can't be deleted right now is at least never taken for a paused transfer.
+        let _ = fs::remove_file(self.dir.join("state"));
         let _ = fs::remove_dir_all(&self.dir);
     }
 
     /// Gives everything its real name and moves it to Downloads. Returns what to show in the file manager.
-    /// Can be repeated if the app was closed in the middle of it.
-    pub fn finish(&self, downloads: &Path) -> Result<Vec<PathBuf>> {
+    /// Can be repeated if the app was closed in the middle of it. The number says how many files the system's
+    /// virus protection took away.
+    pub fn finish(&self, downloads: &Path) -> Result<(Vec<PathBuf>, usize)> {
         let out = self.dir.join("out");
         let placed = self.dir.join("placed");
+        let mut blocked = 0;
         if !placed.exists() {
-            self.place(&out)?;
+            blocked = self.place(&out)?;
             File::create(&placed)?;
         }
         // Two transfers that end together must not pick the same free name.
@@ -557,14 +622,15 @@ impl Staging {
         tops.sort_by_key(|e| e.file_name());
         for top in tops {
             let to = free_name(downloads, &top.file_name().to_string_lossy());
-            fs::rename(top.path(), &to)?;
+            patiently(|| fs::rename(top.path(), &to))?;
             done.push(to);
         }
         self.discard();
-        Ok(done)
+        Ok((done, blocked))
     }
 
-    fn place(&self, out: &Path) -> Result<()> {
+    fn place(&self, out: &Path) -> Result<usize> {
+        let mut blocked = 0;
         fs::create_dir_all(out)?;
         for f in &self.manifest.folders {
             fs::create_dir_all(out.join(safe_path(f)?))?;
@@ -575,26 +641,34 @@ impl Staging {
             let folder = out.join(rel.parent().unwrap_or(Path::new("")));
             fs::create_dir_all(&folder)?;
             let from = self.dir.join(i.to_string());
-            let file = match OpenOptions::new().write(true).open(&from) {
+            let file = match patiently(|| OpenOptions::new().write(true).open(&from)) {
                 Ok(f) => f,
                 // Already moved by an attempt that was cut off.
                 Err(e) if e.kind() == io::ErrorKind::NotFound && folder.join(&name).exists() => continue,
+                // Windows Security removed it or locked it away. The rest is still worth having.
+                Err(e) if cfg!(windows) && (e.kind() == io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(225 | 226))) => {
+                    blocked += 1;
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             };
             if file.metadata()?.len() != f.size {
                 bail!("“{}” is incomplete", short(&f.path));
             }
+            mark_received(&from, f.executable);
             if let Some(when) = UNIX_EPOCH.checked_add(Duration::from_nanos(f.modified.max(0) as u64)) {
                 let _ = file.set_modified(when.min(SystemTime::now()));
             }
-            mark_received(&from, f.executable);
-            fs::rename(&from, free_name(&folder, &name))?;
+            drop(file);
+            let to = free_name(&folder, &name);
+            patiently(|| fs::rename(&from, &to))?;
         }
-        // An app is a folder, and macOS looks at the mark on that folder.
+        // An app is a folder on a Mac, and macOS looks at the mark on that folder.
+        #[cfg(target_os = "macos")]
         for folder in WalkDir::new(out).min_depth(1).into_iter().flatten().filter(|e| e.file_type().is_dir()) {
             mark_received(folder.path(), false);
         }
-        Ok(())
+        Ok(blocked)
     }
 }
 
@@ -617,6 +691,16 @@ fn mark_received(path: &Path, _: bool) {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn mark_received(_: &Path, _: bool) {}
 
+/// A dot in front hides a folder everywhere but on Windows.
+#[cfg(windows)]
+fn hide(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the name is a valid, zero-terminated string for the whole call.
+    unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
+}
+
 fn private_folder(path: &Path) -> io::Result<()> {
     if !path.is_dir() {
         fs::create_dir(path)?;
@@ -626,6 +710,8 @@ fn private_folder(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    hide(path);
     Ok(())
 }
 
@@ -639,7 +725,8 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = options.open(&temp)?;
     file.write_all(bytes)?;
     file.sync_data()?;
-    fs::rename(&temp, path)?;
+    drop(file);
+    patiently(|| fs::rename(&temp, path))?;
     Ok(())
 }
 
@@ -690,7 +777,7 @@ mod tests {
         let d = lab("finish");
         let m = Manifest { files: vec![file("P/a", 1), file("P/b", 1), file("c", 1)], folders: vec!["P".into()] };
         for stop_after_names in [false, true] {
-            let (s, ..) = Staging::create(&d, "x", &[1; 16], &m, true).unwrap();
+            let (s, ..) = Staging::create(&d, "x", &[1; 16], &m, true, u64::MAX).unwrap();
             for i in 0..3 {
                 fs::write(s.dir.join(i.to_string()), i.to_string()).unwrap();
             }

@@ -22,10 +22,11 @@ use files::{Layout, Staging};
 use iroh::{
     Endpoint, EndpointId, RelayMode, TransportAddr,
     address_lookup::{self, AddressLookup, EndpointData},
-    endpoint::{Connection, ConnectionError, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, VarInt, presets},
+    endpoint::{ConnectOptions, Connection, ConnectionError, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, VarInt, presets},
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::{StreamExt, boxed::BoxStream};
+use noq_proto::congestion;
 use serde::Serialize;
 use store::{Contact, Invite, Queued, Saved, clean_name};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -37,8 +38,6 @@ const BLOCK: usize = 1024 * 1024;
 const STALLED: Duration = Duration::from_secs(120);
 /// How long someone nearby may be gone before what was meant for them is given up.
 const LEFT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
-/// Room to leave on the disk.
-const SPARE: u64 = 200 << 20;
 const INVITE_DAYS: u64 = 3;
 /// Told to someone whose invite link was already used or is too old.
 const USED_LINK: u32 = 2;
@@ -96,7 +95,7 @@ pub struct JobView {
     pub error: Option<String>,
     /// Where received files are.
     pub saved: Vec<PathBuf>,
-    /// Links inside folders, which are not sent.
+    /// Sending: links inside folders, which are left out. Receiving: files that virus protection took away.
     pub skipped: usize,
 }
 
@@ -227,6 +226,8 @@ struct Arriving {
     /// Set when this attempt ends. Nothing may touch the files after that.
     over: watch::Sender<bool>,
     saving: Mutex<()>,
+    /// Files being written. Opening them again for every piece would make virus scanners look every time.
+    open: Mutex<HashMap<usize, Arc<std::fs::File>>>,
 }
 
 struct Slot(Toss, (EndpointId, Key), watch::Receiver<bool>);
@@ -281,6 +282,27 @@ struct Pieces {
     busy: HashSet<u32>,
     left: u32,
     touched: BTreeSet<usize>,
+}
+
+/// How a connection behaves. Two ways of finding the right speed, because each is poor where the other is good.
+/// Measured with 1 GB between a Mac and a Windows laptop on one Wi-Fi: 73 against 4 MB/s for the first. On an
+/// imitated line with 30 ms and one lost packet in a thousand, the second is several times faster.
+fn transport(near: bool) -> Result<QuicTransportConfig> {
+    // Roomy windows keep a fast line full even when the other side is on another continent.
+    let config = QuicTransportConfig::builder()
+        .max_concurrent_uni_streams(VarInt::from_u32(LANES as u32 * 4))
+        .max_concurrent_bidi_streams(VarInt::from_u32(4))
+        .stream_receive_window(VarInt::from_u32(16 << 20))
+        .receive_window(VarInt::from_u32(96 << 20))
+        .send_window(96 << 20)
+        .keep_alive_interval(Duration::from_secs(4))
+        .max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
+    Ok(if near {
+        config.congestion_controller_factory(Arc::new(congestion::CubicConfig::default()))
+    } else {
+        config.congestion_controller_factory(Arc::new(congestion::Bbr3Config::default()))
+    }
+    .build())
 }
 
 fn has(bits: &[u8], i: u32) -> bool {
@@ -339,21 +361,10 @@ impl Toss {
         saved.queue.retain(|q| known.contains(&q.to));
         store::save(&options.home, &saved)?;
 
-        // Roomy windows keep a fast line full even when the other side is on another continent.
-        let transport = QuicTransportConfig::builder()
-            .max_concurrent_uni_streams(VarInt::from_u32(LANES as u32 * 4))
-            .max_concurrent_bidi_streams(VarInt::from_u32(4))
-            .stream_receive_window(VarInt::from_u32(16 << 20))
-            .receive_window(VarInt::from_u32(96 << 20))
-            .send_window(96 << 20)
-            .keep_alive_interval(Duration::from_secs(4))
-            .max_idle_timeout(Some(Duration::from_secs(15).try_into()?))
-            .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
-            .build();
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(key)
             .alpns(vec![ALPN.to_vec()])
-            .transport_config(transport);
+            .transport_config(transport(false)?);
         match options.route {
             Route::Best => {}
             Route::LocalOnly => builder = builder.relay_mode(RelayMode::Disabled).clear_address_lookup(),
@@ -693,6 +704,7 @@ impl Toss {
                 IncomingAddr::Relay { endpoint_id, .. } => endpoint_id.to_string(),
                 _ => String::new(),
             };
+            let near = self.is_near(&incoming.remote_addr());
             let Some(knock) = self.count(8, move |s, by| tally(&mut s.knocking, &from, by)) else {
                 incoming.refuse();
                 continue;
@@ -700,7 +712,12 @@ impl Toss {
             let me = self.clone();
             tokio::spawn(async move {
                 let greeted = tokio::time::timeout(Duration::from_secs(15), async {
-                    let conn = incoming.await?;
+                    let conn = if near {
+                        let config = me.0.endpoint.create_server_config_builder(vec![ALPN.to_vec()]);
+                        incoming.accept_with(Arc::new(config.set_transport_config(transport(true)?).build()))?.await?
+                    } else {
+                        incoming.await?
+                    };
                     let result = me.greet_back(&conn).await;
                     if result.is_err() {
                         conn.close(VarInt::from_u32(1), b"not allowed");
@@ -717,6 +734,20 @@ impl Toss {
                     Err(_) => tracing::debug!("turned away: too slow"),
                 }
             });
+        }
+    }
+
+    fn is_near(&self, from: &IncomingAddr) -> bool {
+        match from {
+            IncomingAddr::Ip(a) => match a.ip().to_canonical() {
+                // At home, IPv6 addresses are public ones that share their first half.
+                std::net::IpAddr::V6(ip) if !is_local(&a.ip()) => self.0.endpoint.addr().addrs.iter().any(|own| {
+                    matches!(own, TransportAddr::Ip(std::net::SocketAddr::V6(own)) if own.ip().segments()[..4] == ip.segments()[..4])
+                }),
+                ip => is_local(&ip),
+            },
+            IncomingAddr::Relay { endpoint_id, .. } => self.lock().nearby.contains(endpoint_id),
+            _ => false,
         }
     }
 
@@ -804,12 +835,14 @@ impl Toss {
         if id == self.0.endpoint.id() || s.peers.contains_key(&id) || !s.dialing.insert(id) {
             return;
         }
+        let near = s.nearby.contains(&id);
         let hello = Hello { name: s.saved.name.clone(), platform: platform(), token, session: self.0.session, friend };
         drop(s);
         let me = self.clone();
         self.0.runtime.spawn(async move {
             let greeted = tokio::time::timeout(Duration::from_secs(12), async {
-                let conn = me.0.endpoint.connect(id, ALPN).await?;
+                let config = ConnectOptions::new().with_transport_config(transport(near)?);
+                let conn = me.0.endpoint.connect_with_opts(id, ALPN, config).await?.await?;
                 let (mut tx, mut rx) = conn.open_bi().await?;
                 wire::put(&mut tx, &Request::Hello(hello)).await?;
                 tx.finish()?;
@@ -1076,7 +1109,7 @@ impl Toss {
             let result = loop {
                 let began = Instant::now();
                 let last = quick >= 4;
-                let result = me.give(&conn, &next, moved.clone(), stopped.clone(), last).await;
+                let result = me.give(&conn, &next, moved.clone(), stopped.clone()).await;
                 let changed = result.as_ref().is_err_and(|e| e.is::<files::Changed>());
                 if !changed || last || conn.close_reason().is_some() || *stopped.borrow() {
                     break result;
@@ -1117,7 +1150,7 @@ impl Toss {
         });
     }
 
-    async fn give(&self, conn: &Connection, q: &Queued, moved: Arc<AtomicU64>, mut stopped: watch::Receiver<bool>, last: bool) -> Result<Stage> {
+    async fn give(&self, conn: &Connection, q: &Queued, moved: Arc<AtomicU64>, mut stopped: watch::Receiver<bool>) -> Result<Stage> {
         let paths = q.paths.clone();
         self.with_job(q.job, |j| j.view.stage = Stage::Reading);
         let files::Scan { manifest, sources, skipped } = tokio::task::spawn_blocking(move || files::scan(&paths)).await??;
@@ -1202,7 +1235,8 @@ impl Toss {
         lanes.shutdown().await;
         let last = match &result {
             _ if cancelled => Some(Note::Cancel),
-            Err(e) if e.is::<files::Changed>() && !last => Some(Note::Changed),
+            // Also when it gives up: what arrived stays useful for the next time.
+            Err(e) if e.is::<files::Changed>() => Some(Note::Changed),
             Err(_) if conn.close_reason().is_none() => Some(Note::Failed),
             _ => None,
         };
@@ -1243,6 +1277,10 @@ impl Toss {
             return reply(&mut tx, Answer::Done).await;
         }
         let (slot, mut replaced) = self.take_slot((peer, key)).await?;
+        // The attempt before this one may have finished while this one was waiting for it.
+        if self.lock().saved.arrived.contains(&ticket) {
+            return reply(&mut tx, Answer::Done).await;
+        }
 
         // Someone who used an invite link has to be confirmed before they can ask anything.
         let mut changes = self.changes();
@@ -1276,13 +1314,28 @@ impl Toss {
         if !agreed && !self.ask(peer, &manifest, total, &mut notes, &mut replaced).await? {
             return reply(&mut tx, Answer::No).await;
         }
+        // Room that other running transfers still need is not free, except on Windows, where it is already set aside.
+        let spoken_for: u64 = if cfg!(windows) {
+            0
+        } else {
+            let s = self.lock();
+            s.arriving.values().map(|a| a.staging.layout.total.saturating_sub(a.moved.load(Relaxed))).sum()
+        };
+        let _ = std::fs::create_dir_all(&downloads);
+        let free = fs4::available_space(&downloads).unwrap_or(u64::MAX).saturating_sub(spoken_for);
         let (staging, have) = match resumed {
-            Some(all) => all,
+            Some((staging, have)) => {
+                let needed = (total - staging.layout.moved(&have)).saturating_add(files::SPARE);
+                if !cfg!(windows) && free < needed {
+                    return self.no_space(peer, &manifest, total, &mut tx, files::NoSpace { needed, free }).await;
+                }
+                (staging, have)
+            }
             None => {
                 let (d, w, m) = (downloads.clone(), who.clone(), manifest.clone());
                 let made = tokio::task::spawn_blocking(move || {
                     std::fs::create_dir_all(&d)?;
-                    Staging::create(&d, &w, &key, &m, !agreed)
+                    Staging::create(&d, &w, &key, &m, !agreed, free)
                 });
                 match made.await? {
                     Ok((staging, have, gone)) => {
@@ -1290,6 +1343,10 @@ impl Toss {
                         (staging, have)
                     }
                     Err(e) => {
+                        let e = match e.downcast::<files::NoSpace>() {
+                            Ok(no) => return self.no_space(peer, &manifest, total, &mut tx, no).await,
+                            Err(e) => e,
+                        };
                         self.failed(peer, &manifest, total, why_not_saved(&e));
                         reply(&mut tx, Answer::CantSave).await?;
                         return Err(e);
@@ -1299,22 +1356,6 @@ impl Toss {
         };
 
         let already = staging.layout.moved(&have);
-        // Room that other running transfers still need is not free.
-        let spoken_for: u64 = {
-            let s = self.lock();
-            s.arriving.values().map(|a| a.staging.layout.total.saturating_sub(a.moved.load(Relaxed))).sum()
-        };
-        let free = fs4::available_space(&downloads).unwrap_or(u64::MAX).saturating_sub(spoken_for);
-        let needed = (total - already).saturating_add(SPARE);
-        if free < needed {
-            if already == 0 {
-                tokio::task::spawn_blocking(move || staging.discard()).await?;
-            }
-            let why = format!("There isn't enough space. This needs {}, and {} is free.", size_text(needed), size_text(free));
-            self.failed(peer, &manifest, total, why);
-            return reply(&mut tx, Answer::NoSpace { free }).await;
-        }
-
         let count = wire::pieces(total);
         let left = (0..count).filter(|i| !has(&have, *i)).count() as u32;
         let moved = Arc::new(AtomicU64::new(already));
@@ -1326,6 +1367,7 @@ impl Toss {
             events,
             over: watch::Sender::new(false),
             saving: Mutex::new(()),
+            open: Mutex::default(),
         });
         let (stop, mut stopped) = watch::channel(false);
         let job = {
@@ -1352,8 +1394,9 @@ impl Toss {
 
         // Broken off, but worth keeping what arrived.
         let mut stalled = false;
+        let mut silent = false;
         let mut saving: Option<tokio::task::JoinHandle<()>> = None;
-        let result: Result<Option<Vec<PathBuf>>> = async {
+        let result: Result<Option<(Vec<PathBuf>, usize)>> = async {
             // If the sender has just stopped, writing fails before their note about it is read. The note decides.
             let _ = wire::put(&mut tx, &Answer::Yes { have }).await;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -1369,6 +1412,7 @@ impl Toss {
                             progress = (now, Instant::now());
                         } else if progress.1.elapsed() > STALLED {
                             stalled = true;
+                            silent = true;
                             bail!("nothing has arrived for a while");
                         }
                         if last_save.elapsed() > Duration::from_secs(3) && saving.as_ref().is_none_or(|t| t.is_finished()) {
@@ -1405,7 +1449,11 @@ impl Toss {
             }
             arriving.clone().remember().await?;
             let (a, d) = (arriving.clone(), self.0.downloads.clone());
-            let saved = tokio::task::spawn_blocking(move || a.staging.finish(&d)).await??;
+            let saved = tokio::task::spawn_blocking(move || {
+                a.open.lock().unwrap().clear();
+                a.staging.finish(&d)
+            })
+            .await??;
             {
                 let mut s = self.lock();
                 s.saved.arrived.push(ticket);
@@ -1427,16 +1475,24 @@ impl Toss {
         if let Some(t) = saving.take() {
             let _ = t.await;
         }
+        arriving.open.lock().unwrap().clear();
         let lost = result.is_err() && (stalled || conn.close_reason().is_some() || *slot.2.borrow());
         // Stopped or removed at the same moment.
-        let lost = lost && self.lock().jobs.iter().any(|j| j.view.id == job);
-        if lost {
-            self.lock().broke_off.insert(peer, Instant::now());
-            // Keep what arrived. The sender offers it again as soon as it can.
+        let listed = self.lock().jobs.iter().any(|j| j.view.id == job);
+        let lost = lost && listed;
+        if result.is_err() && listed {
+            // Whatever went wrong, what arrived is worth keeping. Only a person throws it away.
+            if lost {
+                self.lock().broke_off.insert(peer, Instant::now());
+            }
             let _ = arriving.clone().remember().await;
         } else if !matches!(result, Ok(Some(_))) {
             let a = arriving.clone();
             tokio::task::spawn_blocking(move || a.staging.discard()).await?;
+        }
+        if silent {
+            // For the sender this is then a lost connection, so it calls again and goes on by itself.
+            conn.close(VarInt::from_u32(0), b"silent");
         }
         drop(slot);
         if let Err(e) = &result
@@ -1470,7 +1526,7 @@ impl Toss {
                         match &result {
                             Ok(Some(saved)) => {
                                 j.view.stage = Stage::Done;
-                                j.view.saved = saved.clone();
+                                (j.view.saved, j.view.skipped) = saved.clone();
                             }
                             Err(e) => {
                                 j.view.stage = Stage::Failed;
@@ -1485,6 +1541,12 @@ impl Toss {
         self.touch();
         let _ = tokio::time::timeout(Duration::from_secs(5), tx.stopped()).await;
         result.map(|_| ())
+    }
+
+    async fn no_space(&self, peer: EndpointId, manifest: &Manifest, size: u64, tx: &mut SendStream, no: files::NoSpace) -> Result<()> {
+        let why = format!("There isn't enough space. This needs {}, and {} is free.", size_text(no.needed), size_text(no.free));
+        self.failed(peer, manifest, size, why);
+        reply(tx, Answer::NoSpace { free: no.free }).await
     }
 
     /// Shows a transfer that could not even begin.
@@ -1623,10 +1685,24 @@ impl Toss {
 }
 
 impl Arriving {
+    fn file(&self, i: usize) -> std::io::Result<Arc<std::fs::File>> {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = open.get(&i) {
+            return Ok(f.clone());
+        }
+        // A folder can hold more files than a program may have open.
+        if open.len() >= 64 {
+            open.clear();
+        }
+        let f = Arc::new(self.staging.open(i)?);
+        open.insert(i, f.clone());
+        Ok(f)
+    }
+
     async fn write_piece(&self, index: u32, rx: &mut RecvStream, counted: &mut u64) -> Result<()> {
         let mut over = self.over.subscribe();
         for span in self.staging.layout.spans(index) {
-            let mut file = Some(self.staging.open(span.file)?);
+            let file = self.file(span.file)?;
             let mut at = span.offset;
             let end = span.offset + span.len;
             while at < end {
@@ -1641,10 +1717,8 @@ impl Arriving {
                     *counted += part.len() as u64;
                     block.extend_from_slice(&part);
                 }
-                let f = file.take().expect("returned by the last write");
-                file = Some(
-                    tokio::task::spawn_blocking(move || files::write_at(&f, &block, at).map(|_| f)).await??,
-                );
+                let f = file.clone();
+                tokio::task::spawn_blocking(move || files::write_at(&f, &block, at)).await??;
                 at += want as u64;
             }
         }
@@ -1662,7 +1736,9 @@ impl Arriving {
                 let mut p = self.pieces.lock().unwrap();
                 (p.have.clone(), std::mem::take(&mut p.touched))
             };
-            if let Err(e) = self.staging.save(&have, &touched) {
+            // A piece only counts once its bytes really are on the disk.
+            let synced = touched.iter().try_for_each(|i| self.file(*i)?.sync_data());
+            if let Err(e) = synced.map_err(anyhow::Error::from).and_then(|()| self.staging.save(&have)) {
                 tracing::warn!("couldn't note progress: {e:#}");
                 self.pieces.lock().unwrap().touched.extend(touched);
             }
@@ -1715,7 +1791,7 @@ impl Outgoing {
                         let mut block = vec![0; want];
                         if let Err(e) = files::read_at(&f, &mut block, at) {
                             files::unchanged(&f, meta)?;
-                            return Err(e).with_context(|| format!("couldn't read “{}”", files::short(&meta.path)));
+                            return Err(files::unreadable(e, &meta.path));
                         }
                         // Looked at again before the last bytes go out, so a piece is never half old and half new.
                         if at + want as u64 == end {
